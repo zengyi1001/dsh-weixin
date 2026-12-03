@@ -1,6 +1,6 @@
 # dsh-weixin 开发说明
 
-宿主基线为 DSH 0.2.3-alpha.2 和 Node.js 24.22.3。安装和配置见[用户说明](README.md)。
+开发环境使用 DSH 0.2.3-alpha.2 的类型和 Node.js 24.22.3。安装和支持的宿主版本见[用户说明](README.md)。
 
 ```sh
 npm ci
@@ -9,7 +9,7 @@ npm run build
 npm pack
 ```
 
-安装 `.tgz` 无需源码构建。开发时还可运行 `dsh plugin --profile web add /absolute/path/to/dsh-weixin` 链接构建后的源码目录。
+Git 安装使用仓库中提交的 `lib/`。修改源码后运行 `npm run build`，将生成的 `lib/` 与源码一并提交。开发时可以运行 `dsh plugin --profile web add /absolute/path/to/dsh-weixin` 链接构建后的目录。
 
 ## 模块
 

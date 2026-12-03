@@ -4,15 +4,17 @@
 
 ## 安装和连接
 
-当前体验包面向 **DSH 0.2.3-alpha.2**。安装 Node.js 24.22.3 后，把体验包安装到标准 `web` profile：
+支持 **DSH 0.2.2-rc.5** 和 **0.2.3-alpha.2**。桌面端打开「插件 → 添加插件」，粘贴 `github:zengyi1001/dsh-weixin`，安装后按提示重启。
+
+使用标准 `web` profile 时，安装 Node.js 24.22.3 并运行：
 
 ```sh
 dsh --profile web --dump-default-config >/dev/null
-dsh plugin --profile web add /absolute/path/to/dsh-weixin-0.2.0.tgz
+dsh plugin --profile web add github:zengyi1001/dsh-weixin
 dsh --profile web --no-open
 ```
 
-打开 DSH 打印的地址并配置可用模型。在左侧边栏进入「微信 ClawBot」，未绑定时页面会自动显示二维码。每次重新进入页面时，尚未扫码的二维码会自动换新；页面停留期间不会因状态轮询更换二维码，也可点「刷新二维码」手动更新。若已扫码或正在输入手机微信显示的数字，离开后再进入会继续当前绑定流程。绑定后，页面显示连接状态和机器人 ID。确认解除绑定后，页面会生成新的二维码。
+Web 用户打开 DSH 打印的地址。配置可用模型后，在左侧边栏进入「微信 ClawBot」，未绑定时页面会自动显示二维码。每次重新进入页面时，尚未扫码的二维码会自动换新；页面停留期间不会因状态轮询更换二维码，也可点「刷新二维码」手动更新。若已扫码或正在输入手机微信显示的数字，离开后再进入会继续当前绑定流程。绑定后，页面显示连接状态和机器人 ID。确认解除绑定后，页面会生成新的二维码。
 
 如需在终端扫码，用 `DSH_WEIXIN_TERMINAL_BIND=1 dsh --profile web --no-open` 启动。绑定凭据保存在 DSH 凭据服务中，重启可复用。「解除绑定」会停止插件收发并清除本机绑定凭据。如需撤销微信侧授权，在微信内解除连接。
 
