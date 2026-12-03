@@ -4,7 +4,7 @@ import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
 import { createHash } from 'node:crypto'
 import { createInterface } from 'node:readline/promises'
 import QRCode from 'qrcode'
-import { ownerDestination, runChats, type ChatOptions } from './chat.js'
+import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
 import { bind, ExpiredCredentialError, sendText, type Auth } from './ilink.js'
 import { sendAttachment } from './media.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
@@ -43,11 +43,18 @@ export interface Config {
 class PushError extends Error {}
 
 export function applyWeixin(ctx: Context, config: Config = {}): void {
+  const channelCwd = channelWorkspace()
+  void channelCwd.catch(() => {})
+  const detachRestriction = ctx.on('agent/created', async ({ agent }) => {
+    const cwd = await channelCwd
+    if (agent.session.header.cwd === cwd) restrictWeixinAgent(agent)
+  }, { global: true })
   const lifetime = new AbortController()
   let binding: Binding | undefined
   let account: Auth | undefined
   let polling: { abort: AbortController; task: Promise<void> } | undefined
   let disconnecting: Promise<void> | undefined
+  let refreshingBinding: Promise<void> | undefined
   let granting: Promise<void> | undefined
   let pushing: Promise<void> | undefined
   let initializationFailed = false
@@ -64,6 +71,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
 
   ctx.effect(() => async () => {
     lifetime.abort()
+    detachRestriction()
     binding?.abort.abort()
     polling?.abort.abort()
     await Promise.allSettled([init, binding?.task, polling?.task, disconnecting, granting, pushing])
@@ -154,16 +162,16 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         status = { state: 'scanned' }
       },
       async verify(challengeSignal) {
+        challengeSignal.throwIfAborted()
         status = { state: 'need-verification' }
         if (terminal) {
           const input = createInterface({ input: process.stdin, output: process.stdout })
           try {
-            return (await input.question('请输入微信显示的验证码：', { signal: challengeSignal })).trim()
+            return (await input.question('输入手机微信显示的数字：', { signal: challengeSignal })).trim()
           } finally {
             input.close()
           }
         }
-        challengeSignal.throwIfAborted()
         let onAbort: () => void = () => {}
         try {
           return await new Promise<string>((resolve, reject) => {
@@ -193,6 +201,27 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     }).finally(() => {
       if (binding === current) binding = undefined
     })
+  }
+
+  async function refreshBinding(): Promise<void> {
+    if (refreshingBinding) return refreshingBinding
+    refreshingBinding = (async () => {
+      // Only replace a QR while the current binding is still waiting for its
+      // first scan. Keep this check and abort together, before the first await.
+      if (status.state === 'waiting' && binding && !binding.committing) {
+        const current = binding
+        current.abort.abort()
+        await current.task
+        if (!account && status.state === 'waiting') status = { state: 'disconnected' }
+      }
+      if (status.state === 'disconnected' || (status.state === 'error' && !status.hasCredential)) {
+        startBinding()
+      }
+      // starting means a bind is already in flight; scanned, verification,
+      // connected, and credential-backed errors must never be interrupted.
+    })()
+    try { await refreshingBinding }
+    finally { refreshingBinding = undefined }
   }
 
   async function disconnect(): Promise<void> {
@@ -241,7 +270,8 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     lifetime.signal.throwIfAborted()
     switch (action) {
       case 'start':
-        startBinding()
+        if ((payload as { refresh?: unknown } | null)?.refresh === true) await refreshBinding()
+        else startBinding()
         break
       case 'verify': {
         const code = (payload as { code?: unknown } | null)?.code
@@ -256,9 +286,10 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       }
       case 'cancel':
         if (binding && !binding.committing) {
-          binding.abort.abort()
-          await binding.task
-          status = { state: 'disconnected' }
+          const current = binding
+          current.abort.abort()
+          await current.task
+          if (!binding && !account) status = { state: 'disconnected' }
         }
         break
       case 'disconnect':

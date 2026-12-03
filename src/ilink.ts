@@ -106,7 +106,10 @@ export async function bind(callbacks: BindingCallbacks, signal: AbortSignal): Pr
     method: 'POST',
     signal: AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]),
     headers: jsonHeaders(),
-    body: JSON.stringify({ local_token_list: [] }),
+    body: JSON.stringify({
+      local_token_list: [],
+      bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64'),
+    }),
   }).catch(() => {
     lifetime.throwIfAborted()
     throw new Error('获取微信二维码失败，请稍后重试。')

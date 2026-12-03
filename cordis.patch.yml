@@ -1,3 +1,10 @@
 - insert:
+    - id: dsh-weixin-restricted-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-weixin-restricted
+        name: Weixin restricted
+        description: Restricted composition for Weixin channel sessions
+        plugins: []
     - id: weixin
       name: dsh-weixin
