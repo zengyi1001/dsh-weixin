@@ -7,12 +7,13 @@ import QRCode from 'qrcode'
 import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
 import { bind, ExpiredCredentialError, sendText, type Auth } from './ilink.js'
 import { sendAttachment } from './media.js'
+import { SettingsError, WeixinSettingsStore, type SettingsPage, type WeixinSettings } from './settings.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
 
 const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
 const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant'] as const
+const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save'] as const
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 type Action = typeof ACTIONS[number]
 
@@ -43,6 +44,7 @@ export interface Config {
 class PushError extends Error {}
 
 export function applyWeixin(ctx: Context, config: Config = {}): void {
+  const settings = new WeixinSettingsStore(ctx)
   const channelCwd = channelWorkspace()
   void channelCwd.catch(() => {})
   const detachRestriction = ctx.on('agent/created', async ({ agent }) => {
@@ -90,6 +92,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
 
   async function initialize(): Promise<void> {
     if (options.ownerInteractions) options.ownerWorkspace = await resolveWorkspace(config.ownerWorkspace)
+    await settings.load()
     const record = await ctx.credentials.readRecord(AUTH_KEY)
     lifetime.signal.throwIfAborted()
     if (record?.kind === 'grant') {
@@ -128,7 +131,8 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     const signal = AbortSignal.any([lifetime.signal, abort.signal])
     polling = {
       abort,
-      task: runChats(ctx, auth, signal, granted ? options : { ownerInteractions: false, ownerScheduledPush: false }).catch((error: unknown) => {
+      task: runChats(ctx, auth, signal, granted ? options : { ownerInteractions: false, ownerScheduledPush: false },
+        () => settings.current).catch((error: unknown) => {
         if (signal.aborted) return
         status = {
           state: 'error', botId: auth.botId, hasCredential: true,
@@ -255,18 +259,22 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       return new Response(null, { status: 400, headers })
     }
     await init
-    let result: ConnectionRpcResult<BindingStatus>
+    let result: ConnectionRpcResult<BindingStatus | SettingsPage | WeixinSettings>
     try {
       const value = await perform(action, incoming.payload, request.signal)
       result = { ok: true, value }
     } catch (error) {
-      const message = error instanceof PushError ? error.message : '微信连接操作失败，请刷新状态后重试。'
+      const message = error instanceof PushError || error instanceof SettingsError
+        ? error.message
+        : action === 'settings' || action === 'settings-save'
+          ? '无法读取或保存微信 ClawBot 设置，请重试。'
+          : '微信连接操作失败，请刷新状态后重试。'
       result = { ok: false, error: { code: 'dsh-weixin/operation-failed', message, details: {} } }
     }
     return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result }, { headers })
   }
 
-  async function perform(action: Action, payload: unknown, requestSignal: AbortSignal): Promise<BindingStatus> {
+  async function perform(action: Action, payload: unknown, requestSignal: AbortSignal): Promise<BindingStatus | SettingsPage | WeixinSettings> {
     lifetime.signal.throwIfAborted()
     switch (action) {
       case 'start':
@@ -301,6 +309,10 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       case 'owner-grant':
         await changeOwnerGrant((payload as { enabled?: unknown } | null)?.enabled)
         break
+      case 'settings':
+        return settings.page(AbortSignal.any([lifetime.signal, requestSignal]))
+      case 'settings-save':
+        return settings.save(payload, AbortSignal.any([lifetime.signal, requestSignal]))
     }
     return status
   }

@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type Auth } from './ilink.js';
+import type { WeixinSettings } from './settings.js';
 import { type Destination } from './tools.js';
 export interface ChatOptions {
     ownerInteractions: boolean;
@@ -11,4 +12,4 @@ export declare const ALLOWED_WEIXIN_TOOLS: Set<string>;
 export declare function restrictWeixinAgent(agent: Agent): void;
 export declare function channelWorkspace(): Promise<string>;
 export declare function ownerDestination(ctx: Context, auth: Auth): Promise<Destination | undefined>;
-export declare function runChats(ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions): Promise<void>;
+export declare function runChats(ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, getSettings: () => WeixinSettings): Promise<void>;

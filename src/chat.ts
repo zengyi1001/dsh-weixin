@@ -5,6 +5,7 @@ import { SessionLogOffset, type SessionEvent, type SessionId, type UserMessage }
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { chmod, mkdir, realpath } from 'node:fs/promises'
@@ -13,6 +14,7 @@ import { join, resolve } from 'node:path'
 import { ExpiredCredentialError, getUpdates, sendText, sendTyping, typingTicket, type Auth, type InboundMessage } from './ilink.js'
 import { admitWeixinMessage } from './attachments.js'
 import { OwnerInteraction } from './owner.js'
+import type { WeixinSettings } from './settings.js'
 import { registerWeixinTools, type Destination } from './tools.js'
 
 interface RuntimeState {
@@ -28,7 +30,14 @@ interface Chat {
   handle: AgentHandle
   detach?: () => Promise<void>
   pending: Map<string, string>
-  turn?: { number: number; contextToken?: string; text?: string; scheduled?: boolean; typing?: AbortController }
+  turn?: {
+    number: number
+    contextToken?: string
+    text?: string
+    scheduled?: boolean
+    settings?: WeixinSettings
+    typing?: AbortController
+  }
   outgoing: Promise<void>
 }
 
@@ -78,7 +87,9 @@ export async function ownerDestination(ctx: Context, auth: Auth): Promise<Destin
   return saved?.ownerBinding === ownerBinding(auth) && saved.ownerContext ? { to: auth.ownerId, contextToken: saved.ownerContext } : undefined
 }
 
-export async function runChats(ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions): Promise<void> {
+export async function runChats(
+  ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, getSettings: () => WeixinSettings,
+): Promise<void> {
   const channelCwd = await channelWorkspace()
   const key = accountKey(auth)
   const record = await ctx.credentials.readRecord(key)
@@ -119,6 +130,11 @@ export async function runChats(ctx: Context, auth: Auth, signal: AbortSignal, op
       && (message.source as { kind: string }).kind === 'schedule') {
       active.contextToken = state.ownerContext
       active.scheduled = true
+    }
+    if (active.contextToken && !active.settings) {
+      active.settings = getSettings()
+      // DSH captures the model selection immediately after claiming the input.
+      agent.model.select(active.settings.model ?? ctx.agentDefaultModel.currentSelection())
     }
   })
   const detachDiscarded = ctx.on('agent/inbox/discarded', ({ agent, message }) => {
@@ -265,9 +281,15 @@ export async function runChats(ctx: Context, auth: Auth, signal: AbortSignal, op
   async function openChat(sender: string): Promise<Chat> {
     const mappingKey = sessionKey(sender)
     const existing = state.sessions[mappingKey]
-    const selection = ctx.agentDefaultModel.currentSelection()
+    const selection = getSettings().model ?? ctx.agentDefaultModel.currentSelection()
     const isOwner = sender === auth.ownerId && options.ownerInteractions
     function setup(agentCtx: Context, agent: Agent): void {
+      agentCtx.systemPrompt.section({
+        name: 'dsh-weixin:instructions',
+        order: -1100,
+        text: () => bySession.get(agent.id)?.chat.turn?.settings?.prompt ?? '',
+        interpolate: false,
+      })
       const destination = (): Destination | undefined => {
         const token = bySession.get(agent.id)?.chat.turn?.contextToken
         return token ? { to: sender, contextToken: token } : undefined
