@@ -4,8 +4,8 @@ export declare const roleEn: {
     rolesIntro: string;
     roleAdd: string;
     roleList: string;
-    roleBuiltIn: string;
     roleActive: string;
+    roleUnsaved: string;
     roleName: string;
     roleNameHint: string;
     roleNameRequired: string;

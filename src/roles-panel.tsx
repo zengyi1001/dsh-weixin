@@ -1,5 +1,5 @@
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 
 const DEFAULT_ROLE = 'default'
 const NEW_ROLE = ''
@@ -8,7 +8,7 @@ const MAX_PROMPT_LENGTH = 8000
 
 export const roleEn = {
   rolesTitle: 'Roles', rolesIntro: 'Each role has its own prompt, model, and chat history.',
-  roleAdd: 'New role', roleList: 'Role list', roleBuiltIn: 'Built-in', roleActive: 'Current',
+  roleAdd: 'New role', roleList: 'Roles', roleActive: 'Current in Weixin', roleUnsaved: 'Draft',
   roleName: 'Role name', roleNameHint: 'For example, Writer',
   roleNameRequired: 'Enter a role name.', roleNameTaken: 'This name is already in use.',
   roleNameInvalid: 'Use 1 to 32 characters for the role name.',
@@ -32,7 +32,7 @@ export type RoleLocaleKey = keyof typeof roleEn
 
 export const roleZh: Record<RoleLocaleKey, string> = {
   rolesTitle: '角色管理', rolesIntro: '每个角色有自己的提示词、模型和对话历史。',
-  roleAdd: '新增角色', roleList: '角色列表', roleBuiltIn: '内置', roleActive: '当前',
+  roleAdd: '新增角色', roleList: '角色列表', roleActive: '微信当前', roleUnsaved: '草稿',
   roleName: '角色名称', roleNameHint: '例如：写作',
   roleNameRequired: '请输入角色名称。', roleNameTaken: '这个角色名称已被使用。',
   roleNameInvalid: '请使用 1 到 32 个有效字符作为角色名称。',
@@ -83,6 +83,12 @@ const emptyDraft: RoleDraft = { name: '', prompt: '', model: null }
 const nameKey = (name: string): string => name.normalize('NFKC').trim().toLowerCase()
 const modelKey = (model: ModelSelection | null): string => model ? JSON.stringify([model.provider, model.model]) : ''
 
+function differs(draft: RoleDraft, role: Role): boolean {
+  return draft.name !== role.name || draft.prompt !== role.prompt
+    || modelKey(draft.model) !== modelKey(role.model)
+    || draft.model?.reasoningEffort !== role.model?.reasoningEffort
+}
+
 interface PanelProps {
   connection: ConnectionHandle
   observedRoleId?: string
@@ -92,6 +98,9 @@ interface PanelProps {
 export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) {
   const headingId = useId()
   const nameInput = useRef<HTMLInputElement>(null)
+  const tablistId = useId()
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>())
+  const focusNewRole = useRef(false)
   const controller = useRef<AbortController | null>(null)
   const [page, setPage] = useState<RolesPage | null>(null)
   const [selectedId, setSelectedId] = useState(DEFAULT_ROLE)
@@ -126,9 +135,23 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   }, [observedRoleId])
 
   useEffect(() => {
-    if (selectedId === NEW_ROLE) nameInput.current?.focus()
-  }, [selectedId])
+    tabRefs.current.get(selectedId)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (selectedId === NEW_ROLE && focusNewRole.current) {
+      focusNewRole.current = false
+      nameInput.current?.focus({ preventScroll: true })
+    }
+  }, [selectedId, page?.roles])
 
+  const tabs = [
+    ...(page?.roles.map(role => ({
+      id: role.id,
+      name: role.name,
+      draft: drafts[role.id] !== undefined && differs(drafts[role.id], role),
+    })) ?? []),
+    ...(selectedId === NEW_ROLE || drafts[NEW_ROLE] ? [{
+      id: NEW_ROLE, name: drafts[NEW_ROLE]?.name.trim() || t('roleAdd'), draft: true,
+    }] : []),
+  ]
   const selectedRole = page?.roles.find(role => role.id === selectedId)
   const draft = drafts[selectedId] ?? selectedRole ?? emptyDraft
   const selectedModel = page?.models.find(model => modelKey(model) === modelKey(draft.model))
@@ -136,16 +159,41 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   const normalizedName = nameKey(draft.name)
   const nameError = !normalizedName ? 'roleNameRequired' : page?.roles.some(role =>
     role.id !== selectedId && nameKey(role.name) === normalizedName) ? 'roleNameTaken' : undefined
-  const dirty = selectedRole === undefined
-    || draft.name !== selectedRole.name || draft.prompt !== selectedRole.prompt
-    || modelKey(draft.model) !== modelKey(selectedRole.model)
-    || draft.model?.reasoningEffort !== selectedRole.model?.reasoningEffort
+  const dirty = selectedRole === undefined || differs(draft, selectedRole)
+  const tabId = (id: string): string => `${tablistId}-tab-${id || 'draft'}`
+  const panelId = (id: string): string => `${tablistId}-panel-${id || 'draft'}`
 
   function select(id: string): void {
     setSelectedId(id)
     setNameTouched(false)
     setError(null)
     setNotice(null)
+  }
+
+  function focusTab(id: string): void {
+    select(id)
+    tabRefs.current.get(id)?.focus({ preventScroll: true })
+  }
+
+  function addRole(): void {
+    if (selectedId === NEW_ROLE) {
+      nameInput.current?.focus()
+      return
+    }
+    focusNewRole.current = true
+    select(NEW_ROLE)
+  }
+
+  function moveTab(event: KeyboardEvent<HTMLButtonElement>, id: string): void {
+    const index = tabs.findIndex(tab => tab.id === id)
+    let next: number
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = tabs.length - 1
+    else return
+    event.preventDefault()
+    focusTab(tabs[next].id)
   }
 
   function change(patch: Partial<RoleDraft>): void {
@@ -225,89 +273,99 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
           <p>{t('rolesIntro')}</p>
         </div>
         {page && <button type="button" className="dsh-weixin-button" disabled={pending !== null}
-          onClick={() => select(NEW_ROLE)}><span aria-hidden="true">＋</span>{t('roleAdd')}</button>}
+          onClick={addRole}><span aria-hidden="true">＋</span>{t('roleAdd')}</button>}
       </header>
       {page ? (
         <>
-          <div className="dswx-role-layout">
-            <nav aria-label={t('roleList')} className="dswx-role-list">
-              {page.roles.map(role => (
-                <button key={role.id} type="button" aria-current={selectedId === role.id || undefined}
-                  disabled={pending !== null} onClick={() => select(role.id)}>
-                  <span>{role.name}{role.id === DEFAULT_ROLE && <small>{t('roleBuiltIn')}</small>}</span>
-                  {role.id === activeId && <strong>{t('roleActive')}</strong>}
+          <div className="dswx-role-workspace">
+            <div className="dswx-role-tabs" role="tablist" id={tablistId} aria-label={t('roleList')}>
+              {tabs.map(tab => (
+                <button key={tab.id} ref={node => {
+                  if (node) tabRefs.current.set(tab.id, node)
+                  else tabRefs.current.delete(tab.id)
+                }} type="button" role="tab"
+                  id={tabId(tab.id)} aria-controls={panelId(tab.id)} aria-selected={selectedId === tab.id}
+                  tabIndex={selectedId === tab.id ? 0 : -1} disabled={pending !== null}
+                  onClick={() => select(tab.id)} onKeyDown={event => moveTab(event, tab.id)}>
+                  <span className="dswx-role-tab-name" title={tab.name}>{tab.name}</span>
+                  {tab.id === activeId && <span className="dswx-role-tab-active">{t('roleActive')}</span>}
+                  {tab.draft && <small className="dswx-role-draft-tag">{t('roleUnsaved')}</small>}
                 </button>
               ))}
-              {selectedId === NEW_ROLE && <span className="dswx-role-new">{t('roleAdd')}</span>}
-            </nav>
-            <form className="dswx-role-editor" aria-label={selectedRole?.name ?? t('roleAdd')} onSubmit={save}>
-              <label>
-                {t('roleName')}
-                <input ref={nameInput} value={draft.name} maxLength={MAX_NAME_LENGTH} disabled={pending !== null}
-                  aria-invalid={nameTouched && Boolean(nameError)}
-                  aria-describedby={nameTouched && nameError ? headingId + '-name-error' : undefined}
-                  placeholder={t('roleNameHint')} onBlur={() => setNameTouched(true)}
-                  onChange={event => change({ name: event.currentTarget.value })} />
-              </label>
-              {nameTouched && nameError && <p role="alert" className="dswx-role-error" id={headingId + '-name-error'}>{t(nameError)}</p>}
-              <label>
-                {t('rolePrompt')}
-                <textarea value={draft.prompt} maxLength={MAX_PROMPT_LENGTH} disabled={pending !== null}
-                  aria-describedby={headingId + '-count'} placeholder={t('rolePromptHint')}
-                  onChange={event => change({ prompt: event.currentTarget.value })} />
-              </label>
-              <p className="dswx-role-count" id={headingId + '-count'}>{draft.prompt.length} / {MAX_PROMPT_LENGTH}</p>
-              <div className="dswx-role-model-fields">
+            </div>
+            {tabs.filter(tab => tab.id !== selectedId).map(tab => (
+              <div key={tab.id} id={panelId(tab.id)} role="tabpanel" aria-labelledby={tabId(tab.id)} hidden />
+            ))}
+            <div className="dswx-role-tab-panel" role="tabpanel" tabIndex={0} id={panelId(selectedId)} aria-labelledby={tabId(selectedId)}>
+              <form className="dswx-role-editor" aria-label={selectedRole?.name ?? t('roleAdd')} onSubmit={save}>
                 <label>
-                  {t('roleModel')}
-                  <select value={modelKey(draft.model)} disabled={pending !== null} onChange={event => {
-                    const entry = page.models.find(model => modelKey(model) === event.currentTarget.value)
-                    change({ model: entry ? { provider: entry.provider, model: entry.model } : null })
-                  }}>
-                    <option value="">{t('roleDefaultModel')}{defaultModel ? ` (${defaultModel.label})` : ''}</option>
-                    {draft.model && !selectedModel && <option value={modelKey(draft.model)}>
-                      {draft.model.model} ({t('roleUnavailable')})
-                    </option>}
-                    {page.models.map(model => <option key={modelKey(model)} value={modelKey(model)}>
-                      {model.providerLabel} · {model.label}
-                    </option>)}
-                  </select>
-                  {page.models.length === 0 && <small>{t('roleNoModels')}</small>}
+                  {t('roleName')}
+                  <input ref={nameInput} value={draft.name} maxLength={MAX_NAME_LENGTH} disabled={pending !== null}
+                    aria-invalid={nameTouched && Boolean(nameError)}
+                    aria-describedby={nameTouched && nameError ? headingId + '-name-error' : undefined}
+                    placeholder={t('roleNameHint')} onBlur={() => setNameTouched(true)}
+                    onChange={event => change({ name: event.currentTarget.value })} />
                 </label>
-                {draft.model && (selectedModel?.reasoningEfforts.length || draft.model.reasoningEffort) ? (
+                {nameTouched && nameError && <p role="alert" className="dswx-role-error" id={headingId + '-name-error'}>{t(nameError)}</p>}
+                <label>
+                  {t('rolePrompt')}
+                  <textarea value={draft.prompt} maxLength={MAX_PROMPT_LENGTH} disabled={pending !== null}
+                    aria-describedby={headingId + '-count'} placeholder={t('rolePromptHint')}
+                    onChange={event => change({ prompt: event.currentTarget.value })} />
+                </label>
+                <p className="dswx-role-count" id={headingId + '-count'}>{draft.prompt.length} / {MAX_PROMPT_LENGTH}</p>
+                <div className="dswx-role-model-fields">
                   <label>
-                    {t('roleReasoning')}
-                    <select value={draft.model.reasoningEffort ?? ''} disabled={pending !== null} onChange={event => {
-                      const value = event.currentTarget.value
-                      if (draft.model) change({ model: { provider: draft.model.provider, model: draft.model.model,
-                        ...(value ? { reasoningEffort: value } : {}) } })
+                    {t('roleModel')}
+                    <select value={modelKey(draft.model)} disabled={pending !== null} onChange={event => {
+                      const entry = page.models.find(model => modelKey(model) === event.currentTarget.value)
+                      change({ model: entry ? { provider: entry.provider, model: entry.model } : null })
                     }}>
-                      <option value="">{t('roleDefaultReasoning')}</option>
-                      {draft.model.reasoningEffort && !selectedModel?.reasoningEfforts.some(effort => effort.id === draft.model?.reasoningEffort) && (
-                        <option value={draft.model.reasoningEffort}>{draft.model.reasoningEffort} ({t('roleUnavailable')})</option>
-                      )}
-                      {selectedModel?.reasoningEfforts.map(effort => <option key={effort.id} value={effort.id}>{effort.label}</option>)}
+                      <option value="">{t('roleDefaultModel')}{defaultModel ? ` (${defaultModel.label})` : ''}</option>
+                      {draft.model && !selectedModel && <option value={modelKey(draft.model)}>
+                        {draft.model.model} ({t('roleUnavailable')})
+                      </option>}
+                      {page.models.map(model => <option key={modelKey(model)} value={modelKey(model)}>
+                        {model.providerLabel} · {model.label}
+                      </option>)}
                     </select>
+                    {page.models.length === 0 && <small>{t('roleNoModels')}</small>}
                   </label>
-                ) : null}
-              </div>
-              {error && <p role="alert" className="dswx-role-error">{t(error)}</p>}
-              {notice && <p role="status">{t(notice)}</p>}
-              <div className="dswx-role-actions">
-                <button type="submit" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending !== null || !dirty}>
-                  {t(pending === 'save' ? 'roleSaving' : selectedRole ? 'roleSave' : 'roleCreate')}
-                </button>
-                {!dirty && selectedRole && activeId !== null && selectedRole.id !== activeId && (
-                  <button type="button" className="dsh-weixin-button" disabled={pending !== null} onClick={() => { void activate() }}>
-                    {t(pending === 'switch' ? 'roleSwitching' : 'roleUse')}
+                  {draft.model && (selectedModel?.reasoningEfforts.length || draft.model.reasoningEffort) ? (
+                    <label>
+                      {t('roleReasoning')}
+                      <select value={draft.model.reasoningEffort ?? ''} disabled={pending !== null} onChange={event => {
+                        const value = event.currentTarget.value
+                        if (draft.model) change({ model: { provider: draft.model.provider, model: draft.model.model,
+                          ...(value ? { reasoningEffort: value } : {}) } })
+                      }}>
+                        <option value="">{t('roleDefaultReasoning')}</option>
+                        {draft.model.reasoningEffort && !selectedModel?.reasoningEfforts.some(effort => effort.id === draft.model?.reasoningEffort) && (
+                          <option value={draft.model.reasoningEffort}>{draft.model.reasoningEffort} ({t('roleUnavailable')})</option>
+                        )}
+                        {selectedModel?.reasoningEfforts.map(effort => <option key={effort.id} value={effort.id}>{effort.label}</option>)}
+                      </select>
+                    </label>
+                  ) : null}
+                </div>
+                {error && <p role="alert" className="dswx-role-error">{t(error)}</p>}
+                {notice && <p role="status">{t(notice)}</p>}
+                <div className="dswx-role-actions">
+                  <button type="submit" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending !== null || !dirty}>
+                    {t(pending === 'save' ? 'roleSaving' : selectedRole ? 'roleSave' : 'roleCreate')}
                   </button>
-                )}
-                {dirty && <button type="button" className="dsh-weixin-button dsh-weixin-button-quiet" disabled={pending !== null}
-                  onClick={() => { clearDraft(selectedId); select(selectedRole?.id ?? activeId ?? DEFAULT_ROLE) }}>
-                  {t('roleDiscard')}
-                </button>}
-              </div>
-            </form>
+                  {!dirty && selectedRole && activeId !== null && selectedRole.id !== activeId && (
+                    <button type="button" className="dsh-weixin-button" disabled={pending !== null} onClick={() => { void activate() }}>
+                      {t(pending === 'switch' ? 'roleSwitching' : 'roleUse')}
+                    </button>
+                  )}
+                  {dirty && <button type="button" className="dsh-weixin-button dsh-weixin-button-quiet" disabled={pending !== null}
+                    onClick={() => { clearDraft(selectedId); focusTab(selectedRole?.id ?? activeId ?? DEFAULT_ROLE) }}>
+                    {t('roleDiscard')}
+                  </button>}
+                </div>
+              </form>
+            </div>
           </div>
           <dl className="dswx-role-commands" aria-label={t('roleCommands')}>
             <div><dt><code>/roles</code></dt><dd>{t('roleCommandList')}</dd></div>
@@ -375,29 +433,28 @@ const roleStyles = `
     --role-surface: var(--dsw-alias-bg-layer-1, #fff);
     --role-rail: var(--dsw-alias-card-fill, #f6f7f9);
     --role-accent: var(--dsw-alias-state-business-primary, #4d6bfe);
-    container-type: inline-size;
   }
   .dsh-weixin-roles h2 { margin: 0; font-size: 20px; line-height: 1.35; }
   .dsh-weixin-roles p { margin: 0; }
   .dswx-role-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
   .dswx-role-heading p { margin-top: 4px; color: var(--role-muted); font-size: 13px; line-height: 1.5; }
   .dswx-role-heading button { flex: none; gap: 5px; }
-  .dswx-role-layout { display: grid; grid-template-columns: minmax(168px, 0.75fr) minmax(0, 2.25fr); border: 1px solid var(--role-border); border-radius: 14px; background: var(--role-surface); overflow: clip; }
-  .dswx-role-list { display: flex; flex-direction: column; gap: 4px; padding: 10px; min-width: 0; background: var(--role-rail); border-inline-end: 1px solid var(--role-border); }
-  .dswx-role-list button, .dswx-role-new { min-height: 44px; padding: 7px 10px; border: 1px solid transparent; border-radius: 9px; color: inherit; font: inherit; line-height: 1.35; text-align: start; }
-  .dswx-role-list button { display: flex; align-items: center; justify-content: space-between; gap: 7px; width: 100%; background: transparent; cursor: pointer; }
-  .dswx-role-list button span { min-width: 0; overflow-wrap: anywhere; }
-  .dswx-role-list button:hover:not(:disabled), .dswx-role-list button[aria-current], .dswx-role-new { background: var(--role-surface); border-color: var(--role-border); }
-  .dswx-role-list button[aria-current], .dswx-role-new { font-weight: 600; box-shadow: inset 2px 0 var(--role-accent); }
-  .dswx-role-list small { display: block; margin-top: 2px; color: var(--role-muted); font-size: 12px; font-weight: 400; }
-  .dswx-role-list strong { flex: none; color: var(--role-muted); font-size: 12px; font-weight: 500; }
-  .dswx-role-new { display: flex; align-items: center; }
+  .dswx-role-workspace { min-width: 0; border: 1px solid var(--role-border); border-radius: 14px; background: var(--role-surface); overflow: hidden; }
+  .dswx-role-tabs { display: flex; gap: 3px; min-width: 0; padding: 0 12px; scroll-padding-inline: 12px; overflow-x: auto; overscroll-behavior-x: contain; border-bottom: 1px solid var(--role-border); scrollbar-width: thin; }
+  .dswx-role-tabs button { display: flex; align-items: center; gap: 7px; flex: 0 0 auto; min-width: 44px; max-width: 240px; min-height: 48px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; color: var(--role-muted); background: transparent; font: inherit; cursor: pointer; white-space: nowrap; }
+  .dswx-role-tabs button:hover:not(:disabled) { background: var(--role-rail); }
+  .dswx-role-tabs button[aria-selected="true"] { color: var(--dsw-alias-label-primary, #1f2329); border-bottom-color: var(--role-accent); font-weight: 650; }
+  .dswx-role-tab-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .dswx-role-tab-active, .dswx-role-draft-tag { flex: none; padding: 1px 6px; border-radius: 10px; background: var(--role-rail); color: var(--role-muted); font-size: 11px; font-weight: 500; }
+  .dswx-role-tab-active { display: inline-flex; align-items: center; gap: 4px; }
+  .dswx-role-tab-active::before { content: ''; inline-size: 5px; block-size: 5px; border-radius: 50%; background: var(--dsw-alias-state-success-primary, #238853); }
+  .dswx-role-tabs button:focus-visible, .dswx-role-tab-panel:focus-visible { outline: 2px solid var(--role-accent); outline-offset: -3px; }
   .dswx-role-editor { display: grid; align-content: start; gap: 13px; min-width: 0; padding: clamp(16px, 3vw, 24px); }
   .dswx-role-editor label { display: grid; gap: 6px; min-width: 0; font-size: 13px; font-weight: 600; }
   .dswx-role-editor :is(input, textarea, select) { width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--role-border); border-radius: 8px; color: inherit; background: var(--role-surface); font: inherit; font-weight: 400; }
   .dswx-role-editor textarea { min-height: 120px; line-height: 1.5; resize: vertical; }
   .dswx-role-editor :is(input, textarea)::placeholder { color: var(--role-muted); opacity: 1; }
-  .dswx-role-editor :is(input, textarea, select):focus-visible, .dswx-role-list button:focus-visible { outline: 2px solid var(--role-accent); outline-offset: 2px; }
+  .dswx-role-editor :is(input, textarea, select):focus-visible { outline: 2px solid var(--role-accent); outline-offset: 2px; }
   .dswx-role-editor [aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary, #c62828); }
   .dswx-role-editor small, .dswx-role-count { color: var(--role-muted); font-size: 12px; font-weight: 400; }
   .dsh-weixin-roles .dswx-role-count { margin-top: -7px; text-align: end; }
@@ -408,8 +465,4 @@ const roleStyles = `
   .dswx-role-commands div { display: flex; align-items: center; gap: 7px; }
   .dswx-role-commands dt { padding: 1px 5px; border-radius: 4px; background: var(--role-rail); color: var(--dsw-alias-label-primary, #1f2329); }
   .dswx-role-commands dd { margin: 0; }
-  @container (max-width: 580px) {
-    .dswx-role-layout { grid-template-columns: minmax(0, 1fr); }
-    .dswx-role-list { max-block-size: 220px; overflow: auto; border-inline-end: none; border-bottom: 1px solid var(--role-border); }
-  }
 `
