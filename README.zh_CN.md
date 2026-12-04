@@ -6,6 +6,7 @@
 npm ci
 npm run typecheck
 npm run build
+node --test test/roles.test.mjs
 npm pack
 ```
 
@@ -16,6 +17,7 @@ Git 安装使用仓库中提交的 `lib/`。修改源码后运行 `npm run build
 - `src/ilink.ts` 和 `src/media.ts` 处理微信绑定、长轮询、CDN 加密传输和消息发送。参考腾讯 [ClawBot 协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol_zh_CN.md)。微信协议版本为 3.0.0，DSH 插件版本使用后缀标识。
 - `src/attachments.ts` 把附件转为 DSH 持久引用，复用微信语音转写并内联可读的短文本附件。单条消息最多处理 8 个媒体项，下载总额限制为 24 MiB。
 - `src/chat.ts` 按 ClawBot 账号和私聊发送者保存会话映射，将 DSH 已认领的输入与对应的微信回复关联。常规桌面续聊不会回传到微信。定时推送只在已授权的本人会话中回传 `schedule` 来源的结果。
+- `src/settings.ts` 保存角色 ID、提示词、模型和每个私聊的当前角色。默认角色沿用旧会话映射，其余角色按私聊和角色 ID 分开保存。定时任务沿用创建任务时的会话。
 - `src/tools.ts` 注册会话内工具。普通私聊只能发基于对话生成的文本文件。启用本人交互和专用工作目录后，才提供受限的文件工具，宿主每次操作都通过 DSH 审批服务请求授权。
 - `src/owner.ts` 把归属匹配的审批和提问通过一次性指令转发到绑定本人私聊，并校验回复结构。取消、超时和解绑会清理等待中的请求。
 - `src/plugin.ts` 和 `src/client.tsx` 提供已认证的 DSH 左侧「微信 ClawBot」页面，用于扫码、按手机提示输入数字、查看绑定信息和解绑。绑定时可能需要输入手机微信显示的数字。宿主保留推送及远程授权接口。远程授权核对本次扫码凭据和宿主配置的摘要，推送只能发到当前绑定本人最近的私聊上下文。

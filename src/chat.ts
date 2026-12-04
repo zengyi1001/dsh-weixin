@@ -14,7 +14,8 @@ import { join, resolve } from 'node:path'
 import { ExpiredCredentialError, getUpdates, sendText, sendTyping, typingTicket, type Auth, type InboundMessage } from './ilink.js'
 import { admitWeixinMessage } from './attachments.js'
 import { OwnerInteraction } from './owner.js'
-import type { WeixinSettings } from './settings.js'
+import { DEFAULT_ROLE_ID, readRoleSelection, roleNameKey, writeRoleSelection,
+  type WeixinRole, type WeixinSettingsStore } from './settings.js'
 import { registerWeixinTools, type Destination } from './tools.js'
 
 interface RuntimeState {
@@ -27,6 +28,8 @@ interface RuntimeState {
 }
 
 interface Chat {
+  sender: string
+  roleId: string
   handle: AgentHandle
   detach?: () => Promise<void>
   pending: Map<string, string>
@@ -35,10 +38,9 @@ interface Chat {
     contextToken?: string
     text?: string
     scheduled?: boolean
-    settings?: WeixinSettings
+    role?: WeixinRole
     typing?: AbortController
   }
-  outgoing: Promise<void>
 }
 
 export interface ChatOptions {
@@ -88,7 +90,7 @@ export async function ownerDestination(ctx: Context, auth: Auth): Promise<Destin
 }
 
 export async function runChats(
-  ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, getSettings: () => WeixinSettings,
+  ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, settings: WeixinSettingsStore,
 ): Promise<void> {
   const channelCwd = await channelWorkspace()
   const key = accountKey(auth)
@@ -101,20 +103,25 @@ export async function runChats(
     seen: saved?.seen ?? [],
     ownerContext: auth.ownerId && saved?.ownerBinding === ownerBinding(auth) ? saved.ownerContext : undefined,
   }
-  const bySender = new Map<string, Chat>()
-  const bySession = new Map<string, { sender: string; chat: Chat }>()
+  const byConversation = new Map<string, Chat>()
+  const bySession = new Map<string, Chat>()
+  const opening = new Map<string, Promise<Chat>>()
+  const outgoing = new Map<string, Promise<void>>()
+  let saving: Promise<void> = Promise.resolve()
   const interaction = new OwnerInteraction(signal)
   const detachSchedule = ctx.on('schedule/resolve-agent', async (sessionId, next) => {
     const owner = auth.ownerId
-    if (!options.ownerScheduledPush || !owner || (state.sessions[sessionKey(owner)] !== sessionId
-      && state.aliases?.[sessionId] !== state.sessions[sessionKey(owner)])) return next()
+    if (!options.ownerScheduledPush || !owner) return next()
+    const target = state.aliases?.[sessionId] ?? sessionId
+    const role = settings.roles.find(({ id }) => state.sessions[sessionKey(owner, id)] === target)
+    if (!role) return next()
     signal.throwIfAborted()
-    const chat = bySender.get(owner)
-    if (!chat || !state.ownerContext) throw new Error('The Weixin scheduled-message session is not ready')
+    if (!state.ownerContext) throw new Error('The Weixin scheduled-message session is not ready')
+    const chat = await openChat(owner, role.id)
     return chat.handle.agent
   }, { prepend: true })
   const detachClaimed = ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
-    const chat = bySession.get(agent.id)?.chat
+    const chat = bySession.get(agent.id)
     const active = chat?.turn
     if (!chat || active?.number !== turn) return
     const contextToken = chat.pending.get(message.id)
@@ -123,27 +130,25 @@ export async function runChats(
       chat.pending.delete(message.id)
       if (!active.typing) {
         active.typing = new AbortController()
-        const sender = bySession.get(agent.id)?.sender
-        if (sender) void showTyping(sender, contextToken, active.typing.signal)
+        void showTyping(chat.sender, contextToken, active.typing.signal)
       }
-    } else if (options.ownerScheduledPush && bySession.get(agent.id)?.sender === auth.ownerId
+    } else if (options.ownerScheduledPush && chat.sender === auth.ownerId
       && (message.source as { kind: string }).kind === 'schedule') {
       active.contextToken = state.ownerContext
       active.scheduled = true
     }
-    if (active.contextToken && !active.settings) {
-      active.settings = getSettings()
+    if (active.contextToken && !active.role) {
+      active.role = getRole(chat.roleId)
       // DSH captures the model selection immediately after claiming the input.
-      agent.model.select(active.settings.model ?? ctx.agentDefaultModel.currentSelection())
+      agent.model.select(active.role.model ?? ctx.agentDefaultModel.currentSelection())
     }
   })
   const detachDiscarded = ctx.on('agent/inbox/discarded', ({ agent, message }) => {
-    bySession.get(agent.id)?.chat.pending.delete(message.id)
+    bySession.get(agent.id)?.pending.delete(message.id)
   })
   const detach = ctx.on('session/event', (session, event) => {
-    const entry = bySession.get(session.id)
-    if (!entry || signal.aborted) return
-    const { sender, chat } = entry
+    const chat = bySession.get(session.id)
+    if (!chat || signal.aborted) return
     switch (event.type) {
       case 'turn/start':
         chat.turn = { number: event.data.turn }
@@ -164,11 +169,7 @@ export async function runChats(
         const success = ['completed', 'max-tokens'].includes(event.data.reason.kind)
         const text = (success ? turn.text?.trim() : '这条消息未能处理，请检查 DSH 的模型设置后重试。')
         if (text) {
-          chat.outgoing = chat.outgoing.then(async () => {
-            for (const chunk of splitText(text)) await sendText(auth, sender, chunk, contextToken, signal)
-          }).catch(() => {
-            if (!signal.aborted) ctx.logger.warn('dsh-weixin: Weixin reply delivery failed')
-          })
+          deliver(chat.sender, contextToken, text, turn.role, turn.scheduled)
         }
         break
       }
@@ -177,11 +178,6 @@ export async function runChats(
   let backoff = 1000
   let requestTimeout = 40_000
   try {
-    if (options.ownerScheduledPush && auth.ownerId && state.ownerContext && state.sessions[sessionKey(auth.ownerId)]) {
-      await openChat(auth.ownerId).catch(() => {
-        if (!signal.aborted) ctx.logger.warn('dsh-weixin: failed to restore the owner scheduled-message session')
-      })
-    }
     while (!signal.aborted) {
       try {
         const updates = await getUpdates(auth, state.cursor, requestTimeout, signal)
@@ -193,15 +189,8 @@ export async function runChats(
         const seen = state.seen.slice(-2000)
         const cursor = updates.get_updates_buf ?? previousCursor
         if (cursor !== previousCursor || (updates.msgs?.length ?? 0) > 0) {
-          await ctx.credentials.modifyRecord(key, async () => ({
-            kind: 'grant', payload: {
-              cursor, sessions: { ...state.sessions }, aliases: { ...state.aliases }, seen,
-              ...(state.ownerContext ? { ownerContext: state.ownerContext, ownerBinding: ownerBinding(auth) } : {}),
-            },
-          }))
+          await persist(() => ({ cursor, seen }))
         }
-        state.cursor = cursor
-        state.seen = seen
         if (updates.longpolling_timeout_ms && updates.longpolling_timeout_ms > 0) {
           requestTimeout = Math.min(updates.longpolling_timeout_ms + 5000, 120_000)
         }
@@ -219,8 +208,44 @@ export async function runChats(
     detachClaimed()
     detachDiscarded()
     detachSchedule()
-    const chats = [...bySender.values()]
-    await Promise.allSettled(chats.flatMap(chat => [chat.handle.dispose(), chat.outgoing, chat.detach?.()]))
+    await Promise.allSettled(opening.values())
+    await Promise.allSettled([
+      ...[...byConversation.values()].flatMap(chat => [chat.handle.dispose(), chat.detach?.()]),
+      ...outgoing.values(), saving,
+    ])
+  }
+
+  function persist(change: () => Partial<RuntimeState>): Promise<void> {
+    const write = saving.then(async () => {
+      const patch = change()
+      const next = { ...state, ...patch }
+      await ctx.credentials.modifyRecord(key, async () => ({
+        kind: 'grant', payload: {
+          cursor: next.cursor, sessions: { ...next.sessions }, aliases: { ...next.aliases }, seen: [...next.seen],
+          ...(next.ownerContext ? { ownerContext: next.ownerContext, ownerBinding: ownerBinding(auth) } : {}),
+        },
+      }))
+      Object.assign(state, patch)
+    })
+    saving = write.catch(() => {})
+    return write
+  }
+
+  function deliver(sender: string, token: string, text: string, role?: WeixinRole, scheduled = false): Promise<void> {
+    const previous = outgoing.get(sender) ?? Promise.resolve()
+    const delivery = previous.then(async () => {
+      const current = role && !scheduled
+        ? await readRoleSelection(ctx, auth, sender).catch(() => role.id)
+        : role?.id
+      const labeled = role && (scheduled || current !== role.id) ? `【${role.name}】\n${text}` : text
+      for (const chunk of splitText(labeled)) await sendText(auth, sender, chunk, token, signal)
+    }).catch(() => {
+      if (!signal.aborted) ctx.logger.warn('dsh-weixin: Weixin reply delivery failed')
+    }).finally(() => {
+      if (outgoing.get(sender) === delivery) outgoing.delete(sender)
+    })
+    outgoing.set(sender, delivery)
+    return delivery
   }
 
   async function showTyping(to: string, contextToken: string, turnSignal: AbortSignal): Promise<void> {
@@ -245,21 +270,26 @@ export async function runChats(
     if (!sender || !contextToken || message.group_id || (message.message_type !== undefined && message.message_type !== 1)) return
     const id = message.message_id == null ? undefined : String(message.message_id)
     if (id && state.seen.includes(id)) return
+    const items = message.item_list ?? []
+    const text = items.filter(item => item.type === 1).map(item => item.text_item?.text).join('\n').trim()
     if (sender === auth.ownerId) {
       state.ownerContext = contextToken
-      const text = message.item_list?.filter(item => item.type === 1).map(item => item.text_item?.text).join('\n').trim()
       if (text && interaction.answer(text)) {
         if (id) state.seen.push(id)
         return
       }
     }
+    if (items.every(item => item.type === 1) && await handleRoleCommand(sender, contextToken, text)) {
+      if (id) state.seen.push(id)
+      return
+    }
     const content = await admitWeixinMessage(ctx, message, signal)
     if (content.length === 0) return
-    const chat = bySender.get(sender) ?? await openChat(sender)
+    const role = getRole(await readRoleSelection(ctx, auth, sender))
+    const chat = await openChat(sender, role.id)
     signal.throwIfAborted()
     if (chat.pending.size >= 20) {
-      const current = chat
-      current.outgoing = current.outgoing.then(() => sendText(auth, sender, '待处理消息较多，请稍后重试。', contextToken, signal)).catch(() => {})
+      void deliver(sender, contextToken, '待处理消息较多，请稍后重试。', role)
     } else {
       const messageId = randomUUID() as UserMessage['id']
       chat.pending.set(messageId, contextToken)
@@ -273,33 +303,81 @@ export async function runChats(
     if (id) state.seen.push(id)
   }
 
-  function sessionKey(sender: string): string {
-    if (sender !== auth.ownerId || !options.ownerInteractions) return sender
-    return `owner-${createHash('sha256').update(JSON.stringify(['private-session-v1', sender, options.ownerWorkspace])).digest('hex')}`
+  function getRole(id: string): WeixinRole {
+    return settings.role(id) ?? settings.role(DEFAULT_ROLE_ID)!
   }
 
-  async function openChat(sender: string): Promise<Chat> {
-    const mappingKey = sessionKey(sender)
+  async function handleRoleCommand(sender: string, token: string, text: string): Promise<boolean> {
+    const command = /^\/(roles|role|use)(?=\s|$)([\s\S]*)$/u.exec(text)
+    if (!command) return false
+    const [, name, rest] = command
+    const argument = rest.trim()
+    let reply: string
+    if (name === 'use') {
+      const role = argument && settings.roles.find(item => roleNameKey(item.name) === roleNameKey(argument))
+      if (role) {
+        await writeRoleSelection(ctx, auth, sender, role.id)
+        reply = `已切换到「${role.name}」。后续消息会发送到这个角色。`
+      } else {
+        reply = argument ? '找不到这个角色。发送 /roles 查看可用角色。' : '切换角色请发送 /use 角色名。'
+      }
+    } else if (argument) {
+      reply = `请直接发送 /${name}。`
+    } else {
+      const current = getRole(await readRoleSelection(ctx, auth, sender))
+      reply = name === 'role'
+        ? `当前角色是「${current.name}」。发送 /roles 查看角色。`
+        : ['可用角色', ...settings.roles.map(role => `• ${role.name}${role.id === current.id ? '（当前）' : ''}`),
+          '', '发送 /use 角色名 可以切换。'].join('\n')
+    }
+    await deliver(sender, token, reply)
+    return true
+  }
+
+  function sessionKey(sender: string, roleId: string): string {
+    const senderKey = sender === auth.ownerId && options.ownerInteractions
+      ? `owner-${createHash('sha256').update(JSON.stringify(['private-session-v1', sender, options.ownerWorkspace])).digest('hex')}`
+      : sender
+    // The built-in role keeps the exact keys used before role support.
+    return roleId === DEFAULT_ROLE_ID ? senderKey
+      : `role-${createHash('sha256').update(JSON.stringify([senderKey, roleId])).digest('hex')}`
+  }
+
+  function openChat(sender: string, roleId: string): Promise<Chat> {
+    signal.throwIfAborted()
+    const mappingKey = sessionKey(sender, roleId)
+    const current = byConversation.get(mappingKey)
+    if (current) return Promise.resolve(current)
+    const pending = opening.get(mappingKey)
+    if (pending) return pending
+    const entry = attachChat(sender, roleId, mappingKey).finally(() => opening.delete(mappingKey))
+    opening.set(mappingKey, entry)
+    return entry
+  }
+
+  async function attachChat(sender: string, roleId: string, mappingKey: string): Promise<Chat> {
     const existing = state.sessions[mappingKey]
-    const selection = getSettings().model ?? ctx.agentDefaultModel.currentSelection()
+    const selection = getRole(roleId).model ?? ctx.agentDefaultModel.currentSelection()
     const isOwner = sender === auth.ownerId && options.ownerInteractions
     function setup(agentCtx: Context, agent: Agent): void {
       agentCtx.systemPrompt.section({
         name: 'dsh-weixin:instructions',
         order: -1100,
-        text: () => bySession.get(agent.id)?.chat.turn?.settings?.prompt ?? '',
+        text: () => bySession.get(agent.id)?.turn?.role?.prompt ?? '',
         interpolate: false,
       })
       const destination = (): Destination | undefined => {
-        const token = bySession.get(agent.id)?.chat.turn?.contextToken
+        const token = bySession.get(agent.id)?.turn?.contextToken
         return token ? { to: sender, contextToken: token } : undefined
       }
       registerWeixinTools(agentCtx, agent, auth, destination, signal, isOwner, options.ownerWorkspace,
-        options.ownerScheduledPush, () => bySession.get(agent.id)?.chat.turn?.scheduled === true)
+        options.ownerScheduledPush, () => bySession.get(agent.id)?.turn?.scheduled === true)
       if (isOwner) {
         interaction.install(agentCtx, agent, () => {
           const target = destination()
-          return target ? (text, requestSignal) => sendText(auth, target.to, text, target.contextToken, requestSignal) : undefined
+          const role = bySession.get(agent.id)?.turn?.role ?? getRole(roleId)
+          return target ? (text, requestSignal) => sendText(auth, target.to,
+            role.id === DEFAULT_ROLE_ID ? text : `【${role.name}】\n${text}`, target.contextToken, requestSignal) : undefined
         })
       }
     }
@@ -344,30 +422,28 @@ export async function runChats(
           parentSource: { sessionId: legacySeed!.sessionId, endSeq: seed.inheritedEventCount } } : {}),
         agentOptions: selection, setup, signal,
       })
-      if (legacySeed && existing) {
-        const aliases = { ...state.aliases }
-        for (const [alias, target] of Object.entries(aliases)) {
-          if (target === legacySeed.sessionId) aliases[alias] = sessionId
-        }
-        aliases[legacySeed.sessionId] = sessionId
-        try {
-          const persistence = ctx.get('sessionPersistence') as { flush?: () => Promise<void> } | undefined
-          if (typeof persistence?.flush === 'function') await persistence.flush()
-          await ctx.credentials.modifyRecord(key, async () => ({ kind: 'grant', payload: {
-            cursor: state.cursor, sessions: { ...state.sessions, [mappingKey]: sessionId }, aliases, seen: state.seen,
-            ...(state.ownerContext ? { ownerContext: state.ownerContext, ownerBinding: ownerBinding(auth) } : {}),
-          } }))
-        } catch (error) {
-          await handle.dispose()
-          throw error
-        }
-        state.aliases = aliases
+      try {
+        const persistence = ctx.get('sessionPersistence') as { flush?: () => Promise<void> } | undefined
+        if (typeof persistence?.flush === 'function') await persistence.flush()
+        await persist(() => {
+          const sessions: RuntimeState['sessions'] = Object.assign(Object.create(null), state.sessions)
+          sessions[mappingKey] = sessionId
+          if (!legacySeed) return { sessions }
+          const aliases: RuntimeState['sessions'] = Object.assign(Object.create(null), state.aliases)
+          for (const [alias, target] of Object.entries(aliases)) {
+            if (target === legacySeed.sessionId) aliases[alias] = sessionId
+          }
+          aliases[legacySeed.sessionId] = sessionId
+          return { sessions, aliases }
+        })
+      } catch (error) {
+        await handle.dispose()
+        throw error
       }
-      state.sessions[mappingKey] = sessionId
     }
-    const chat: Chat = { handle, detach, pending: new Map(), outgoing: Promise.resolve() }
-    bySender.set(sender, chat)
-    bySession.set(handle.agent.id, { sender, chat })
+    const chat: Chat = { sender, roleId, handle, detach, pending: new Map() }
+    byConversation.set(mappingKey, chat)
+    bySession.set(handle.agent.id, chat)
     return chat
   }
 }

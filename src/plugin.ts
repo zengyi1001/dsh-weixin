@@ -7,13 +7,13 @@ import QRCode from 'qrcode'
 import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
 import { bind, ExpiredCredentialError, sendText, type Auth } from './ilink.js'
 import { sendAttachment } from './media.js'
-import { SettingsError, WeixinSettingsStore, type SettingsPage, type WeixinSettings } from './settings.js'
+import { DEFAULT_ROLE_ID, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
 
 const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
 const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save'] as const
+const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use'] as const
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 type Action = typeof ACTIONS[number]
 
@@ -25,8 +25,16 @@ type BindingStatus = {
   canPush?: boolean
   ownerGrantAvailable?: boolean
   ownerGranted?: boolean
+  activeRoleId?: string
   error?: string
 }
+
+interface RolesPage extends SettingsPage {
+  roles: readonly WeixinRole[]
+  activeRoleId: string | null
+}
+
+type ActionResult = BindingStatus | RolesPage | WeixinRole | { activeRoleId: string }
 
 interface Binding {
   abort: AbortController
@@ -132,7 +140,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     polling = {
       abort,
       task: runChats(ctx, auth, signal, granted ? options : { ownerInteractions: false, ownerScheduledPush: false },
-        () => settings.current).catch((error: unknown) => {
+        settings).catch((error: unknown) => {
         if (signal.aborted) return
         status = {
           state: 'error', botId: auth.botId, hasCredential: true,
@@ -259,7 +267,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       return new Response(null, { status: 400, headers })
     }
     await init
-    let result: ConnectionRpcResult<BindingStatus | SettingsPage | WeixinSettings>
+    let result: ConnectionRpcResult<ActionResult>
     try {
       const value = await perform(action, incoming.payload, request.signal)
       result = { ok: true, value }
@@ -269,14 +277,26 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         : action === 'settings' || action === 'settings-save'
           ? '无法读取或保存微信 ClawBot 设置，请重试。'
           : '微信连接操作失败，请刷新状态后重试。'
-      result = { ok: false, error: { code: 'dsh-weixin/operation-failed', message, details: {} } }
+      const code = error instanceof SettingsError ? `dsh-weixin/settings-${error.code}` : 'dsh-weixin/operation-failed'
+      result = { ok: false, error: { code, message, details: {} } }
     }
     return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result }, { headers })
   }
 
-  async function perform(action: Action, payload: unknown, requestSignal: AbortSignal): Promise<BindingStatus | SettingsPage | WeixinSettings> {
+  async function currentOwnerRole(): Promise<string | null> {
+    const auth = account
+    if (!auth?.ownerId) return null
+    const selected = await readRoleSelection(ctx, auth, auth.ownerId)
+    return settings.role(selected)?.id ?? DEFAULT_ROLE_ID
+  }
+
+  async function perform(action: Action, payload: unknown, requestSignal: AbortSignal): Promise<ActionResult> {
     lifetime.signal.throwIfAborted()
     switch (action) {
+      case 'status': {
+        const activeRoleId = await currentOwnerRole()
+        return activeRoleId === null ? status : { ...status, activeRoleId }
+      }
       case 'start':
         if ((payload as { refresh?: unknown } | null)?.refresh === true) await refreshBinding()
         else startBinding()
@@ -310,9 +330,21 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         await changeOwnerGrant((payload as { enabled?: unknown } | null)?.enabled)
         break
       case 'settings':
-        return settings.page(AbortSignal.any([lifetime.signal, requestSignal]))
+        return {
+          ...await settings.page(AbortSignal.any([lifetime.signal, requestSignal])),
+          roles: settings.roles, activeRoleId: await currentOwnerRole(),
+        }
       case 'settings-save':
         return settings.save(payload, AbortSignal.any([lifetime.signal, requestSignal]))
+      case 'role-use': {
+        const auth = account
+        const roleId = (payload as { roleId?: unknown } | null)?.roleId
+        if (!auth?.ownerId || status.state !== 'connected' || disconnecting || typeof roleId !== 'string' || !settings.role(roleId)) {
+          throw new SettingsError('当前微信账号无法切换到这个角色。', 'switch-unavailable')
+        }
+        await writeRoleSelection(ctx, auth, auth.ownerId, roleId)
+        return { activeRoleId: roleId }
+      }
     }
     return status
   }

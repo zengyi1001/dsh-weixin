@@ -8,6 +8,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import { roleEn, roleZh, WeixinRolesPanel, type RoleLocaleKey } from './roles-panel.js'
 
 const NS = 'weixin'
 const PANEL_ID = 'weixin' as MainPanelId
@@ -23,33 +24,13 @@ interface WeixinStatus {
   error?: string
   botId?: string
   hasCredential?: boolean
+  activeRoleId?: string
 }
 
 /** Services injected into the Weixin connection page. */
 interface WeixinPageInjected {
   connection: ConnectionHandle
 }
-
-interface WeixinModel {
-  provider: string
-  providerLabel: string
-  model: string
-  label: string
-  reasoningEfforts: Array<{ id: string; label: string }>
-}
-
-interface WeixinModelSelection {
-  provider: string
-  model: string
-  reasoningEffort?: string
-}
-
-interface WeixinSettings {
-  prompt: string
-  model: WeixinModelSelection | null
-}
-
-const MAX_PROMPT_LENGTH = 8_000
 
 type WeixinLocaleKey =
   | 'title' | 'connectTitle' | 'connectedTitle' | 'status'
@@ -58,10 +39,7 @@ type WeixinLocaleKey =
   | 'disconnectConfirm' | 'disconnectCancel' | 'verifyHint' | 'botId'
   | 'requestFailed' | 'qrAlt' | 'qrMissing' | 'scanHint' | 'working'
   | 'statusChecking' | 'refreshQr'
-  | 'settingsTitle' | 'settingsDescription' | 'promptLabel' | 'promptHint' | 'promptCount'
-  | 'modelLabel' | 'followDefaultModel' | 'defaultModel' | 'noModels' | 'reasoningLabel' | 'providerDefault'
-  | 'saveSettings' | 'settingsLoading' | 'settingsSaving' | 'settingsSaved' | 'settingsFailed'
-  | 'promptTooLong' | 'retrySettings' | 'savedRouteUnavailable' | 'savedReasoningUnavailable'
+  | RoleLocaleKey
 
 const en: Record<WeixinLocaleKey, string> = {
   title: 'Weixin ClawBot',
@@ -90,26 +68,7 @@ const en: Record<WeixinLocaleKey, string> = {
   qrMissing: 'The QR code is not available yet.',
   scanHint: 'Scan this code with Weixin on your phone.',
   working: 'Please wait…',
-  settingsTitle: 'Prompt and model',
-  settingsDescription: 'These settings apply to the next Weixin turn, including ongoing conversations.',
-  promptLabel: 'System prompt',
-  promptHint: 'Optional instructions for the Weixin assistant',
-  promptCount: '{count} / 8000',
-  modelLabel: 'Model',
-  followDefaultModel: 'Follow DSH default',
-  defaultModel: 'DSH default: {model}',
-  noModels: 'Add a model in DSH Settings to select it here.',
-  reasoningLabel: 'Reasoning effort',
-  providerDefault: 'Provider default',
-  saveSettings: 'Save settings',
-  settingsLoading: 'Loading settings…',
-  settingsSaving: 'Saving…',
-  settingsSaved: 'Settings saved.',
-  settingsFailed: 'Could not load or save settings. Try again shortly.',
-  promptTooLong: 'Prompt must be 8,000 characters or fewer.',
-  retrySettings: 'Retry loading settings',
-  savedRouteUnavailable: 'saved route unavailable',
-  savedReasoningUnavailable: 'saved value unavailable',
+  ...roleEn
 }
 
 const zh: Record<WeixinLocaleKey, string> = {
@@ -139,26 +98,7 @@ const zh: Record<WeixinLocaleKey, string> = {
   qrMissing: '二维码暂不可用。',
   scanHint: '请使用手机微信扫一扫。',
   working: '正在处理…',
-  settingsTitle: '提示词与模型',
-  settingsDescription: '设置会应用于微信的下一轮对话，包括已有会话。',
-  promptLabel: '系统提示词',
-  promptHint: '为微信助手设置可选指令',
-  promptCount: '{count} / 8000',
-  modelLabel: '模型',
-  followDefaultModel: '跟随 DSH 默认模型',
-  defaultModel: 'DSH 默认：{model}',
-  noModels: '在 DSH 设置中添加可用模型后，就可以在这里选择。',
-  reasoningLabel: '推理强度',
-  providerDefault: '跟随模型默认设置',
-  saveSettings: '保存设置',
-  settingsLoading: '正在加载设置…',
-  settingsSaving: '正在保存…',
-  settingsSaved: '设置已保存。',
-  settingsFailed: '无法加载或保存设置，请稍后重试。',
-  promptTooLong: '提示词不能超过 8000 个字符。',
-  retrySettings: '重新加载设置',
-  savedRouteUnavailable: '已保存的路由当前不可用',
-  savedReasoningUnavailable: '已保存的选项当前不可用',
+  ...roleZh
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -225,14 +165,6 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
   const [requestError, setRequestError] = useState<string | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false)
-  const [settings, setSettings] = useState<WeixinSettings>({ prompt: '', model: null })
-  const [defaultModel, setDefaultModel] = useState<WeixinModelSelection | null>(null)
-  const [models, setModels] = useState<WeixinModel[]>([])
-  const [settingsLoaded, setSettingsLoaded] = useState(false)
-  const [settingsPending, setSettingsPending] = useState(false)
-  const [settingsError, setSettingsError] = useState<string | null>(null)
-  const [settingsNotice, setSettingsNotice] = useState<string | null>(null)
-  const [settingsRetry, setSettingsRetry] = useState(0)
   const controller = useRef<AbortController | null>(null)
   const refreshRef = useRef<(() => Promise<void>) | null>(null)
   const mutationGeneration = useRef(0)
@@ -243,37 +175,6 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
   const disconnectButtonRef = useRef<HTMLButtonElement | null>(null)
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null)
   const startAfterUnlinkRef = useRef(false)
-
-  useEffect(() => {
-    if (!bound) {
-      setSettingsLoaded(false)
-      return
-    }
-    const activeController = controller.current
-    if (activeController === null) return
-    let mounted = true
-    setSettingsLoaded(false)
-    setSettingsError(null)
-    void connection.rpc.call('/api', 'dsh-weixin/settings', {}, activeController.signal).then((result) => {
-      if (!mounted || activeController.signal.aborted) return
-      if (!result.ok) {
-        setSettingsError(safeRpcError(result.error?.message, t('settingsFailed')))
-        return
-      }
-      const parsed = parseSettings(result.value)
-      if (parsed === undefined) {
-        setSettingsError(t('settingsFailed'))
-        return
-      }
-      setSettings(parsed.settings)
-      setDefaultModel(parsed.defaultModel)
-      setModels(parsed.models)
-      setSettingsLoaded(true)
-    }).catch(() => {
-      if (mounted && !activeController.signal.aborted) setSettingsError(t('settingsFailed'))
-    })
-    return () => { mounted = false }
-  }, [bound, connection, settingsRetry, t])
 
   useEffect(() => {
     const abort = new AbortController()
@@ -394,44 +295,11 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
     await call('start', { refresh: true })
   }
 
-  const saveSettings = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
-    event.preventDefault()
-    if (settingsPending || settings.prompt.length > MAX_PROMPT_LENGTH) {
-      if (settings.prompt.length > MAX_PROMPT_LENGTH) setSettingsError(t('promptTooLong'))
-      return
-    }
-    const activeController = controller.current
-    if (activeController === null) return
-    setSettingsPending(true)
-    setSettingsError(null)
-    setSettingsNotice(null)
-    const model = settings.model === null ? null : { ...settings.model }
-    try {
-      const result = await connection.rpc.call('/api', 'dsh-weixin/settings-save', { prompt: settings.prompt, model }, activeController.signal)
-      if (!activeController.signal.aborted) {
-        if (!result.ok) setSettingsError(safeRpcError(result.error?.message, t('settingsFailed')))
-        else {
-          const saved = parseSavedSettings(result.value)
-          if (saved === undefined) setSettingsError(t('settingsFailed'))
-          else {
-            setSettings(saved)
-            setSettingsNotice(t('settingsSaved'))
-          }
-        }
-      }
-    } catch {
-      if (!activeController.signal.aborted) setSettingsError(t('settingsFailed'))
-    } finally {
-      if (!activeController.signal.aborted) setSettingsPending(false)
-    }
-  }
-
   const visibleState = !statusLoaded || pending === 'start' || pending === 'refresh' ? 'starting' : status.state
   const statusLabel = statusLoaded ? t(visibleState === 'need-verification' ? 'needVerification' : visibleState) : t('statusChecking')
   const activeLogin = ['starting', 'waiting', 'scanned', 'need-verification'].includes(visibleState)
   const qr = safeQrDataUrl(status.qr)
   const title = bound ? t('connectedTitle') : t('connectTitle')
-  const selectedModel = models.find((item) => modelKey(item) === modelKey(settings.model))
 
   return (
     <div className="dsh-weixin-panel" style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 'calc(var(--dsh-frame-leading-clearance, 0px) + 64px) clamp(16px, 4vw, 32px) 32px' }}>
@@ -504,59 +372,34 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           grid-template-columns: minmax(0, 1fr) auto;
           gap: 8px;
         }
-        .dsh-weixin-panel .dsh-weixin-account-card {
-          overflow: hidden;
-          border: 0;
-          border-radius: 0;
-          background: transparent;
-        }
-        .dsh-weixin-panel .dsh-weixin-account-row {
+        .dsh-weixin-panel .dsh-weixin-page-bound { max-width: 940px; }
+        .dsh-weixin-panel .dsh-weixin-account-header {
           display: flex;
-          align-items: center;
-          gap: 10px;
-          min-width: 0;
-          padding: 16px 0;
-          border-top: 1px solid var(--dsw-alias-border-l2);
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 12px;
+          margin-bottom: 28px;
         }
-        .dsh-weixin-panel .dsh-weixin-account-status { font-weight: 600; }
+        .dsh-weixin-panel .dsh-weixin-account-header h1 { margin-bottom: 8px; }
+        .dsh-weixin-panel .dsh-weixin-account-meta {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 6px 16px;
+          color: var(--dsw-alias-label-secondary, #616872);
+          font-size: 13px;
+        }
+        .dsh-weixin-panel .dsh-weixin-account-status { display: inline-flex; align-items: center; gap: 7px; }
         .dsh-weixin-panel .dsh-weixin-status-dot {
           flex: none;
-          width: 8px;
-          height: 8px;
+          width: 7px;
+          height: 7px;
           border-radius: 50%;
-          background: var(--dsw-alias-state-success-primary, #22c55e);
+          background: var(--dsw-alias-state-success-primary, #238853);
         }
-        .dsh-weixin-panel .dsh-weixin-status-dot-error { background: var(--dsw-alias-state-error-primary, #ef4444); }
-        .dsh-weixin-panel .dsh-weixin-account-label { color: var(--dsw-alias-label-secondary, #666); }
-        .dsh-weixin-panel .dsh-weixin-account-value { min-width: 0; margin-left: auto; text-align: right; }
-        .dsh-weixin-panel .dsh-weixin-account-value code { overflow-wrap: anywhere; }
-        .dsh-weixin-panel .dsh-weixin-account-divider { height: 1px; background: var(--dsw-alias-border-l2, #e5e7eb); }
-        .dsh-weixin-panel .dsh-weixin-account-actions { padding-top: 12px; }
-        .dsh-weixin-panel .dsh-weixin-settings {
-          display: grid;
-          gap: 14px;
-          padding: 18px 0 4px;
-          border-top: 1px solid var(--dsw-alias-border-l2, #e5e7eb);
-        }
-        .dsh-weixin-panel .dsh-weixin-settings h2 { margin: 0; font-size: 16px; line-height: 1.4; font-weight: 600; }
-        .dsh-weixin-panel .dsh-weixin-settings p { margin: 0; }
-        .dsh-weixin-panel .dsh-weixin-field { display: grid; gap: 6px; min-width: 0; }
-        .dsh-weixin-panel .dsh-weixin-field label { font-weight: 500; }
-        .dsh-weixin-panel .dsh-weixin-field textarea,
-        .dsh-weixin-panel .dsh-weixin-field select {
-          width: 100%; min-width: 0; min-height: 44px; padding: 9px 11px;
-          border: 1px solid var(--dsw-alias-border-l2, #e5e7eb); border-radius: 10px;
-          background: var(--dsw-alias-bg-layer-1, #fff); color: var(--dsw-alias-label-primary, #1f2329);
-          font: inherit;
-        }
-        .dsh-weixin-panel .dsh-weixin-field textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
-        .dsh-weixin-panel .dsh-weixin-field textarea:focus-visible,
-        .dsh-weixin-panel .dsh-weixin-field select:focus-visible {
-          outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d6bfe)); outline-offset: 2px;
-        }
-        .dsh-weixin-panel .dsh-weixin-settings-meta { text-align: end; font-size: 12px; }
-        .dsh-weixin-panel .dsh-weixin-settings-error { color: var(--dsw-alias-state-error-primary, #c62828); }
-        .dsh-weixin-panel .dsh-weixin-settings-save { justify-self: start; }
+        .dsh-weixin-panel .dsh-weixin-status-dot-error { background: var(--dsw-alias-state-error-primary, #c62828); }
+        .dsh-weixin-panel .dsh-weixin-account-id { overflow-wrap: anywhere; }
+        .dsh-weixin-panel .dsh-weixin-account-header > button { flex: none; }
         .dsh-weixin-panel .dsh-weixin-confirm {
           display: flex;
           flex-wrap: wrap;
@@ -627,31 +470,39 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
         .dsh-weixin-panel [role="status"] { color: var(--dsw-alias-label-secondary, #666); }
         @media (max-width: 480px) {
           .dsh-weixin-panel .dsh-weixin-page h1 { font-size: 22px; }
-          .dsh-weixin-panel .dsh-weixin-account-row { flex-wrap: wrap; }
           .dsh-weixin-panel .dsh-weixin-verify input::placeholder { font-size: 13px; }
         }
       `}</style>
-      <section className="dsh-weixin-page" aria-labelledby={titleId}>
-        {bound && <h1 id={titleId}>{title}</h1>}
-        {bound && (requestError || statusError || status.error) && (
-          <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
-        )}
-
+      <section className={`dsh-weixin-page${bound ? ' dsh-weixin-page-bound' : ''}`} aria-labelledby={titleId}>
         {bound ? (
-          <div className="dsh-weixin-account-card">
-            <div className="dsh-weixin-account-row dsh-weixin-account-status" role="status" aria-live="polite">
-              <span className="dsh-weixin-account-label">{t('status')}</span>
-              <span className={`dsh-weixin-status-dot${status.state === 'error' ? ' dsh-weixin-status-dot-error' : ''}`} aria-hidden="true" />
-              <span>{statusLabel}</span>
-            </div>
-            {status.botId && (
-              <div className="dsh-weixin-account-row">
-                <span className="dsh-weixin-account-label">{t('botId')}</span>
-                <span className="dsh-weixin-account-value"><code>{status.botId}</code></span>
+          <>
+            <header className="dsh-weixin-account-header">
+              <div>
+                <h1 id={titleId}>{title}</h1>
+                <div className="dsh-weixin-account-meta">
+                  <span className="dsh-weixin-account-status" role="status">
+                    <span className={`dsh-weixin-status-dot${status.state === 'error' ? ' dsh-weixin-status-dot-error' : ''}`} aria-hidden="true" />
+                    {statusLabel}
+                  </span>
+                  {status.botId && <span className="dsh-weixin-account-id">{t('botId')} <code>{status.botId}</code></span>}
+                </div>
               </div>
+              {!confirmingDisconnect && (
+                <button
+                  ref={disconnectButtonRef}
+                  className="dsh-weixin-button dsh-weixin-button-quiet"
+                  type="button"
+                  disabled={pending !== null}
+                  onClick={() => setConfirmingDisconnect(true)}
+                >
+                  {t('disconnect')}
+                </button>
+              )}
+            </header>
+            {(requestError || statusError || status.error) && (
+              <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
             )}
-            <div className="dsh-weixin-account-divider" />
-            {confirmingDisconnect ? (
+            {confirmingDisconnect && (
               <div className="dsh-weixin-confirm" role="group" aria-label={t('disconnectPrompt')}>
                 <p>{t('disconnectPrompt')}</p>
                 <button
@@ -672,106 +523,9 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
                   {t('disconnectCancel')}
                 </button>
               </div>
-            ) : (
-              <div className="dsh-weixin-account-actions">
-                <button
-                  ref={disconnectButtonRef}
-                  className="dsh-weixin-button dsh-weixin-button-danger"
-                  type="button"
-                  disabled={pending !== null}
-                  onClick={() => setConfirmingDisconnect(true)}
-                >
-                  {t('disconnect')}
-                </button>
-              </div>
             )}
-            <form className="dsh-weixin-settings" onSubmit={(event) => { void saveSettings(event) }} aria-labelledby={`${titleId}-settings`}>
-              <div>
-                <h2 id={`${titleId}-settings`}>{t('settingsTitle')}</h2>
-                <p id={`${titleId}-settings-description`} className="dsh-weixin-hint">{t('settingsDescription')}</p>
-              </div>
-              {!settingsLoaded ? (
-                <div>
-                  {settingsError
-                    ? <p className="dsh-weixin-settings-error" role="alert">{settingsError}</p>
-                    : <p role="status">{t('settingsLoading')}</p>}
-                  {settingsError && <button className="dsh-weixin-button" type="button" onClick={() => setSettingsRetry((value) => value + 1)}>{t('retrySettings')}</button>}
-                </div>
-              ) : (
-                <>
-                  <div className="dsh-weixin-field">
-                    <label htmlFor={`${titleId}-prompt`}>{t('promptLabel')}</label>
-                    <textarea
-                      id={`${titleId}-prompt`}
-                      aria-describedby={`${titleId}-settings-description ${titleId}-prompt-count`}
-                      value={settings.prompt}
-                      maxLength={MAX_PROMPT_LENGTH}
-                      placeholder={t('promptHint')}
-                      disabled={settingsPending}
-                      onChange={(event) => {
-                        setSettings({ ...settings, prompt: event.currentTarget.value })
-                        setSettingsError(null)
-                        setSettingsNotice(null)
-                      }}
-                    />
-                    <div className="dsh-weixin-settings-meta">
-                      <span id={`${titleId}-prompt-count`}>{t('promptCount').replace('{count}', String(settings.prompt.length))}</span>
-                    </div>
-                  </div>
-                  <div className="dsh-weixin-field">
-                    <label htmlFor={`${titleId}-model`}>{t('modelLabel')}</label>
-                    <select
-                      id={`${titleId}-model`}
-                      aria-describedby={models.length === 0 ? `${titleId}-model-hint` : undefined}
-                      value={settings.model === null ? '' : modelKey(settings.model)}
-                      disabled={settingsPending}
-                      onChange={(event) => {
-                        const option = models.find((item) => modelKey(item) === event.currentTarget.value)
-                        setSettings({ ...settings, model: option ? { provider: option.provider, model: option.model } : null })
-                        setSettingsNotice(null)
-                      }}
-                    >
-                      <option value="">{defaultModel
-                        ? t('defaultModel').replace('{model}', `${defaultModel.provider}/${defaultModel.model}`)
-                        : t('followDefaultModel')}</option>
-                      {settings.model !== null && !models.some((item) => modelKey(item) === modelKey(settings.model)) && (
-                        <option value={modelKey(settings.model)}>{settings.model.provider}/{settings.model.model} · {t('savedRouteUnavailable')}</option>
-                      )}
-                      {models.map((item) => (
-                        <option key={modelKey(item)} value={modelKey(item)}>{item.providerLabel} · {item.label}</option>
-                      ))}
-                    </select>
-                    {models.length === 0 && <p id={`${titleId}-model-hint`} className="dsh-weixin-hint">{t('noModels')}</p>}
-                  </div>
-                  {settings.model && ((selectedModel?.reasoningEfforts.length ?? 0) > 0 || settings.model.reasoningEffort) && (
-                    <div className="dsh-weixin-field">
-                      <label htmlFor={`${titleId}-reasoning`}>{t('reasoningLabel')}</label>
-                      <select
-                        id={`${titleId}-reasoning`}
-                        value={settings.model.reasoningEffort ?? ''}
-                        disabled={settingsPending}
-                        onChange={(event) => setSettings({
-                          ...settings,
-                          model: { ...settings.model!, ...(event.currentTarget.value ? { reasoningEffort: event.currentTarget.value } : { reasoningEffort: undefined }) },
-                        })}
-                      >
-                        <option value="">{t('providerDefault')}</option>
-                        {settings.model.reasoningEffort && !selectedModel?.reasoningEfforts.some((effort) => effort.id === settings.model?.reasoningEffort) && (
-                          <option value={settings.model.reasoningEffort}>{settings.model.reasoningEffort} · {t('savedReasoningUnavailable')}</option>
-                        )}
-                        {selectedModel?.reasoningEfforts.map((effort) => <option key={effort.id} value={effort.id}>{effort.label}</option>)}
-                      </select>
-                    </div>
-                  )}
-                  {settingsError && <p className="dsh-weixin-settings-error" role="alert">{settingsError}</p>}
-                  {settingsNotice && <p role="status" aria-live="polite">{settingsNotice}</p>}
-                  <button className="dsh-weixin-button dsh-weixin-button-primary dsh-weixin-settings-save" type="submit" disabled={settingsPending || !settingsLoaded}>
-                    {settingsPending ? t('settingsSaving') : t('saveSettings')}
-                  </button>
-                </>
-              )}
-            </form>
-          </div>
+            <WeixinRolesPanel key={status.botId ?? 'weixin'} t={t} connection={connection} observedRoleId={status.activeRoleId} />
+          </>
         ) : (
           <div className="dsh-weixin-bind-flow">
             <h1 id={titleId} ref={titleRef} tabIndex={-1}>{title}</h1>
@@ -866,6 +620,7 @@ function parseStatus(value: unknown): WeixinStatus | undefined {
     ...(typeof candidate.qr === 'string' ? { qr: candidate.qr } : {}),
     ...(typeof candidate.error === 'string' ? { error: candidate.error } : {}),
     ...(typeof candidate.botId === 'string' ? { botId: candidate.botId } : {}),
+    ...(typeof candidate.activeRoleId === 'string' ? { activeRoleId: candidate.activeRoleId } : {}),
     ...(candidate.hasCredential === true ? { hasCredential: true } : {}),
   }
 }
@@ -874,52 +629,4 @@ function parseStatus(value: unknown): WeixinStatus | undefined {
 function safeRpcError(value: unknown, fallback: string): string {
   if (typeof value !== 'string' || value.length > 300 || !/[\u3400-\u9fff]/u.test(value)) return fallback
   return value
-}
-
-function modelKey(value: { provider: string; model: string } | null | undefined): string {
-  return value ? JSON.stringify([value.provider, value.model]) : ''
-}
-
-function parseModelSelection(value: unknown): WeixinModelSelection | null | undefined {
-  if (value === null) return null
-  if (typeof value !== 'object' || value === null) return undefined
-  const candidate = value as Record<string, unknown>
-  if (typeof candidate.provider !== 'string' || typeof candidate.model !== 'string') return undefined
-  return {
-    provider: candidate.provider,
-    model: candidate.model,
-    ...(typeof candidate.reasoningEffort === 'string' ? { reasoningEffort: candidate.reasoningEffort } : {}),
-  }
-}
-
-function parseSavedSettings(value: unknown): WeixinSettings | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const candidate = value as Record<string, unknown>
-  const model = parseModelSelection(candidate.model)
-  if (typeof candidate.prompt !== 'string' || candidate.prompt.length > MAX_PROMPT_LENGTH || model === undefined) return undefined
-  return { prompt: candidate.prompt, model }
-}
-
-function parseSettings(value: unknown): { settings: WeixinSettings; defaultModel: WeixinModelSelection; models: WeixinModel[] } | undefined {
-  if (typeof value !== 'object' || value === null) return undefined
-  const candidate = value as Record<string, unknown>
-  const settings = parseSavedSettings(candidate.settings)
-  const defaultModel = parseModelSelection(candidate.defaultModel)
-  if (settings === undefined || defaultModel === undefined || defaultModel === null || !Array.isArray(candidate.models)) return undefined
-  const models: WeixinModel[] = []
-  for (const raw of candidate.models) {
-    if (typeof raw !== 'object' || raw === null) continue
-    const item = raw as Record<string, unknown>
-    if (typeof item.provider !== 'string' || typeof item.providerLabel !== 'string'
-      || typeof item.model !== 'string' || typeof item.label !== 'string' || !Array.isArray(item.reasoningEfforts)) continue
-    const reasoningEfforts = item.reasoningEfforts.flatMap((rawEffort) => {
-      if (typeof rawEffort !== 'object' || rawEffort === null) return []
-      const effort = rawEffort as Record<string, unknown>
-      return typeof effort.id === 'string' && typeof effort.label === 'string'
-        ? [{ id: effort.id, label: effort.label }]
-        : []
-    })
-    models.push({ provider: item.provider, providerLabel: item.providerLabel, model: item.model, label: item.label, reasoningEfforts })
-  }
-  return { settings, defaultModel, models }
 }
