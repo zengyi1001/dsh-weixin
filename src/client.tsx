@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import type {} from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -13,6 +13,8 @@ import { roleEn, roleZh, WeixinRolesPanel, type RoleLocaleKey } from './roles-pa
 const NS = 'weixin'
 const PANEL_ID = 'weixin' as MainPanelId
 const REFRESH_INTERVAL_MS = 2_000
+const PAGE_TABS = ['connection', 'roles'] as const
+type PageTab = typeof PAGE_TABS[number]
 const VALID_STATES = new Set([
   'disconnected', 'starting', 'waiting', 'scanned', 'need-verification', 'connected', 'error',
 ])
@@ -33,7 +35,7 @@ interface WeixinPageInjected {
 }
 
 type WeixinLocaleKey =
-  | 'title' | 'connectTitle' | 'connectedTitle' | 'status'
+  | 'title' | 'connectTitle' | 'connectionTab' | 'rolesNeedBinding' | 'goToConnection' | 'status'
   | 'disconnected' | 'starting' | 'waiting' | 'scanned' | 'needVerification' | 'connected' | 'error'
   | 'cancel' | 'verify' | 'disconnect' | 'disconnectPrompt'
   | 'disconnectConfirm' | 'disconnectCancel' | 'verifyHint' | 'botId'
@@ -44,7 +46,9 @@ type WeixinLocaleKey =
 const en: Record<WeixinLocaleKey, string> = {
   title: 'Weixin ClawBot',
   connectTitle: 'Scan to connect Weixin ClawBot',
-  connectedTitle: 'Weixin ClawBot',
+  connectionTab: 'Connection',
+  rolesNeedBinding: 'Connect Weixin to manage roles.',
+  goToConnection: 'Go to Connection',
   status: 'Status',
   disconnected: 'Not connected',
   starting: 'Preparing QR code…',
@@ -74,7 +78,9 @@ const en: Record<WeixinLocaleKey, string> = {
 const zh: Record<WeixinLocaleKey, string> = {
   title: '微信 ClawBot',
   connectTitle: '扫码绑定 微信 ClawBot',
-  connectedTitle: '微信 ClawBot',
+  connectionTab: '连接',
+  rolesNeedBinding: '绑定微信后即可管理角色。',
+  goToConnection: '前往连接',
   status: '连接状态',
   disconnected: '未绑定',
   starting: '正在准备二维码…',
@@ -153,10 +159,13 @@ function WeixinSidebarIcon({ size }: PropsRuntime<'sidebar.panellist'>) {
 
 type WeixinPageProps = PropsRuntime<'main'> & PropsLocale<typeof NS> & InjectFace<WeixinPageInjected>
 
-/** Show either the QR binding flow or the minimal bound-account details. */
+/** Keep the binding flow and role settings in separate views. */
 function WeixinPanel({ t, connection }: WeixinPageProps) {
   const titleId = useId()
   const titleRef = useRef<HTMLHeadingElement | null>(null)
+  const pageTabs = useRef<Partial<Record<PageTab, HTMLButtonElement>>>({})
+  const [activeTab, setActiveTab] = useState<PageTab>('connection')
+  const [rolesVisited, setRolesVisited] = useState(false)
   const [status, setStatus] = useState<WeixinStatus>({ state: 'disconnected' })
   const [statusLoaded, setStatusLoaded] = useState(false)
   const bound = statusLoaded && (status.state === 'connected' || status.hasCredential === true)
@@ -244,19 +253,21 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
 
   useEffect(() => {
     if (previousConfirmRef.current !== confirmingDisconnect) {
-      (confirmingDisconnect ? confirmButtonRef : disconnectButtonRef).current?.focus()
+      if (activeTab === 'connection') {
+        (confirmingDisconnect ? confirmButtonRef : disconnectButtonRef).current?.focus()
+      }
       previousConfirmRef.current = confirmingDisconnect
     }
-  }, [confirmingDisconnect])
+  }, [activeTab, confirmingDisconnect])
 
   useEffect(() => {
     if (!bound && status.state === 'disconnected' && pending === null && startAfterUnlinkRef.current) {
       startAfterUnlinkRef.current = false
       autoStartAttemptedRef.current = true
-      requestAnimationFrame(() => titleRef.current?.focus())
+      if (activeTab === 'connection') titleRef.current?.focus()
       void call('start')
     }
-  }, [bound, pending, status.state])
+  }, [activeTab, bound, pending, status.state])
 
   const call = async (method: 'start' | 'verify' | 'cancel' | 'disconnect', body: object = {}): Promise<void> => {
     const activeController = controller.current
@@ -295,11 +306,26 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
     await call('start', { refresh: true })
   }
 
+  function selectTab(tab: PageTab, focus = false): void {
+    setActiveTab(tab)
+    if (tab === 'roles') setRolesVisited(true)
+    if (focus) pageTabs.current[tab]?.focus()
+  }
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, tab: PageTab): void {
+    let next: PageTab
+    if (event.key === 'Home') next = 'connection'
+    else if (event.key === 'End') next = 'roles'
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = tab === 'connection' ? 'roles' : 'connection'
+    else return
+    event.preventDefault()
+    selectTab(next, true)
+  }
+
   const visibleState = !statusLoaded || pending === 'start' || pending === 'refresh' ? 'starting' : status.state
   const statusLabel = statusLoaded ? t(visibleState === 'need-verification' ? 'needVerification' : visibleState) : t('statusChecking')
   const activeLogin = ['starting', 'waiting', 'scanned', 'need-verification'].includes(visibleState)
   const qr = safeQrDataUrl(status.qr)
-  const title = bound ? t('connectedTitle') : t('connectTitle')
 
   return (
     <div className="dsh-weixin-panel" style={{ height: '100%', overflowY: 'auto', boxSizing: 'border-box', padding: 'calc(var(--dsh-frame-leading-clearance, 0px) + 64px) clamp(16px, 4vw, 32px) 32px' }}>
@@ -308,7 +334,7 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
         .dsh-weixin-panel * { box-sizing: border-box; }
         .dsh-weixin-panel .dsh-weixin-page {
           width: 100%;
-          max-width: 400px;
+          max-width: 900px;
           margin: 0 auto;
           color: var(--dsw-alias-label-primary, #1f2329);
           font-family: var(--dsw-font-family);
@@ -317,11 +343,50 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           overflow-wrap: anywhere;
         }
         .dsh-weixin-panel .dsh-weixin-page h1 {
-          margin: 0 0 10px;
+          margin: 0 0 18px;
           font-size: 24px;
           line-height: 1.4;
           font-weight: 600;
           text-wrap: balance;
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tabs {
+          display: flex;
+          gap: 18px;
+          padding: 0 0 1px;
+          border-bottom: 1px solid var(--dsw-alias-border-l2, #e5e7eb);
+          margin-bottom: 22px;
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tab {
+          position: relative;
+          min-width: 44px;
+          min-height: 44px;
+          padding: 8px 4px;
+          border: 0;
+          border-radius: 5px;
+          background: transparent;
+          color: var(--dsw-alias-label-secondary, #616872);
+          font: inherit;
+          cursor: pointer;
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tab[aria-selected="true"] {
+          color: var(--dsw-alias-label-primary, #1f2329);
+          font-weight: 600;
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tab:hover {
+          color: var(--dsw-alias-label-primary, #1f2329);
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tab[aria-selected="true"]::after {
+          position: absolute;
+          inset: auto 0 -2px;
+          height: 2px;
+          border-radius: 2px 2px 0 0;
+          background: var(--dsw-alias-state-business-primary, #4d6bfe);
+          content: '';
+        }
+        .dsh-weixin-panel .dsh-weixin-page-tab:focus-visible,
+        .dsh-weixin-panel .dsh-weixin-page-tabpanel:focus-visible {
+          outline: 2px solid var(--dsw-focus-ring-color, #4d6bfe);
+          outline-offset: 2px;
         }
         .dsh-weixin-panel .dsh-weixin-hint,
         .dsh-weixin-panel .dsh-weixin-error { color: var(--dsw-alias-label-secondary, #666); }
@@ -357,9 +422,16 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           flex-direction: column;
           align-items: center;
           gap: 14px;
+          max-width: 430px;
+          margin: 20px auto 0;
         }
         .dsh-weixin-panel .dsh-weixin-actions { display: flex; justify-content: center; width: 100%; }
-        .dsh-weixin-panel .dsh-weixin-bind-flow h1 { text-align: center; }
+        .dsh-weixin-panel .dsh-weixin-bind-flow h2 {
+          margin: 0;
+          font-size: 20px;
+          line-height: 1.4;
+          text-align: center;
+        }
         .dsh-weixin-panel .dsh-weixin-bind-flow .dsh-weixin-error { margin: 0; text-align: center; }
         .dsh-weixin-panel .dsh-weixin-verify {
           width: 100%;
@@ -372,23 +444,28 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           grid-template-columns: minmax(0, 1fr) auto;
           gap: 8px;
         }
-        .dsh-weixin-panel .dsh-weixin-page-bound { max-width: 940px; }
-        .dsh-weixin-panel .dsh-weixin-account-header {
-          display: flex;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 12px;
-          margin-bottom: 28px;
+        .dsh-weixin-panel .dsh-weixin-connection-details {
+          max-width: 640px;
+          border: 1px solid var(--dsw-alias-border-l2, #e5e7eb);
+          border-radius: 12px;
+          padding: 0 18px;
         }
-        .dsh-weixin-panel .dsh-weixin-account-header h1 { margin-bottom: 8px; }
-        .dsh-weixin-panel .dsh-weixin-account-meta {
+        .dsh-weixin-panel .dsh-weixin-account-meta { margin: 0; }
+        .dsh-weixin-panel .dsh-weixin-account-row {
           display: flex;
-          flex-wrap: wrap;
           align-items: center;
-          gap: 6px 16px;
-          color: var(--dsw-alias-label-secondary, #616872);
-          font-size: 13px;
+          justify-content: space-between;
+          flex-wrap: wrap;
+          gap: 4px 16px;
+          padding: 15px 0;
         }
+        .dsh-weixin-panel .dsh-weixin-account-row + .dsh-weixin-account-row,
+        .dsh-weixin-panel .dsh-weixin-account-actions { border-top: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }
+        .dsh-weixin-panel .dsh-weixin-account-row dt {
+          color: var(--dsw-alias-label-secondary, #616872);
+        }
+        .dsh-weixin-panel .dsh-weixin-account-row dd { margin: 0; min-width: 0; }
+        .dsh-weixin-panel .dsh-weixin-account-actions { padding: 8px 0; }
         .dsh-weixin-panel .dsh-weixin-account-status { display: inline-flex; align-items: center; gap: 7px; }
         .dsh-weixin-panel .dsh-weixin-status-dot {
           flex: none;
@@ -399,7 +476,12 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
         }
         .dsh-weixin-panel .dsh-weixin-status-dot-error { background: var(--dsw-alias-state-error-primary, #c62828); }
         .dsh-weixin-panel .dsh-weixin-account-id { overflow-wrap: anywhere; }
-        .dsh-weixin-panel .dsh-weixin-account-header > button { flex: none; }
+        .dsh-weixin-panel .dsh-weixin-roles-empty {
+          display: grid;
+          justify-items: start;
+          gap: 8px;
+        }
+        .dsh-weixin-panel .dsh-weixin-roles-empty p { margin: 0; }
         .dsh-weixin-panel .dsh-weixin-confirm {
           display: flex;
           flex-wrap: wrap;
@@ -473,132 +555,182 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           .dsh-weixin-panel .dsh-weixin-verify input::placeholder { font-size: 13px; }
         }
       `}</style>
-      <section className={`dsh-weixin-page${bound ? ' dsh-weixin-page-bound' : ''}`} aria-labelledby={titleId}>
-        {bound ? (
-          <>
-            <header className="dsh-weixin-account-header">
-              <div>
-                <h1 id={titleId}>{title}</h1>
-                <div className="dsh-weixin-account-meta">
-                  <span className="dsh-weixin-account-status" role="status">
-                    <span className={`dsh-weixin-status-dot${status.state === 'error' ? ' dsh-weixin-status-dot-error' : ''}`} aria-hidden="true" />
-                    {statusLabel}
-                  </span>
-                  {status.botId && <span className="dsh-weixin-account-id">{t('botId')} <code>{status.botId}</code></span>}
+      <section className="dsh-weixin-page" aria-labelledby={titleId}>
+        <h1 id={titleId}>{t('title')}</h1>
+        <div className="dsh-weixin-page-tabs" role="tablist" aria-label={t('title')}>
+          {PAGE_TABS.map(tab => (
+            <button
+              key={tab}
+              ref={node => {
+                if (node) pageTabs.current[tab] = node
+                else delete pageTabs.current[tab]
+              }}
+              id={`${titleId}-tab-${tab}`}
+              className="dsh-weixin-page-tab"
+              type="button"
+              role="tab"
+              aria-controls={`${titleId}-panel-${tab}`}
+              aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1}
+              onClick={() => selectTab(tab)}
+              onKeyDown={event => onTabKeyDown(event, tab)}
+            >
+              {t(tab === 'connection' ? 'connectionTab' : 'rolesTitle')}
+            </button>
+          ))}
+        </div>
+
+        <div id={`${titleId}-panel-connection`} className="dsh-weixin-page-tabpanel" role="tabpanel"
+          aria-labelledby={`${titleId}-tab-connection`} tabIndex={0} hidden={activeTab !== 'connection'}>
+          {bound ? (
+            <>
+              <div className="dsh-weixin-connection-details">
+                <dl className="dsh-weixin-account-meta">
+                  <div className="dsh-weixin-account-row">
+                    <dt>{t('status')}</dt>
+                    <dd>
+                      <span className="dsh-weixin-account-status" role="status">
+                        <span className={`dsh-weixin-status-dot${status.state === 'error' ? ' dsh-weixin-status-dot-error' : ''}`} aria-hidden="true" />
+                        {statusLabel}
+                      </span>
+                    </dd>
+                  </div>
+                  {status.botId && (
+                    <div className="dsh-weixin-account-row">
+                      <dt>{t('botId')}</dt>
+                      <dd className="dsh-weixin-account-id"><code>{status.botId}</code></dd>
+                    </div>
+                  )}
+                </dl>
+                <div className="dsh-weixin-account-actions">
+                  {!confirmingDisconnect ? (
+                    <button
+                      ref={disconnectButtonRef}
+                      className="dsh-weixin-button dsh-weixin-button-quiet"
+                      type="button"
+                      disabled={pending !== null}
+                      onClick={() => setConfirmingDisconnect(true)}
+                    >
+                      {t('disconnect')}
+                    </button>
+                  ) : (
+                    <div className="dsh-weixin-confirm" role="group" aria-label={t('disconnectPrompt')}>
+                      <p>{t('disconnectPrompt')}</p>
+                      <button
+                        ref={confirmButtonRef}
+                        className="dsh-weixin-button dsh-weixin-button-danger"
+                        type="button"
+                        disabled={pending !== null}
+                        onClick={() => { void call('disconnect') }}
+                      >
+                        {pending === 'disconnect' ? t('working') : t('disconnectConfirm')}
+                      </button>
+                      <button
+                        className="dsh-weixin-button"
+                        type="button"
+                        disabled={pending !== null}
+                        onClick={() => setConfirmingDisconnect(false)}
+                      >
+                        {t('disconnectCancel')}
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
-              {!confirmingDisconnect && (
-                <button
-                  ref={disconnectButtonRef}
-                  className="dsh-weixin-button dsh-weixin-button-quiet"
-                  type="button"
-                  disabled={pending !== null}
-                  onClick={() => setConfirmingDisconnect(true)}
-                >
-                  {t('disconnect')}
-                </button>
+              {(requestError || statusError || status.error) && (
+                <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
               )}
-            </header>
-            {(requestError || statusError || status.error) && (
-              <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
-            )}
-            {confirmingDisconnect && (
-              <div className="dsh-weixin-confirm" role="group" aria-label={t('disconnectPrompt')}>
-                <p>{t('disconnectPrompt')}</p>
-                <button
-                  ref={confirmButtonRef}
-                  className="dsh-weixin-button dsh-weixin-button-danger"
-                  type="button"
-                  disabled={pending !== null}
-                  onClick={() => { void call('disconnect') }}
-                >
-                  {pending === 'disconnect' ? t('working') : t('disconnectConfirm')}
-                </button>
-                <button
-                  className="dsh-weixin-button"
-                  type="button"
-                  disabled={pending !== null}
-                  onClick={() => setConfirmingDisconnect(false)}
-                >
-                  {t('disconnectCancel')}
-                </button>
-              </div>
-            )}
-            <WeixinRolesPanel key={status.botId ?? 'weixin'} t={t} connection={connection} observedRoleId={status.activeRoleId} />
-          </>
-        ) : (
-          <div className="dsh-weixin-bind-flow">
-            <h1 id={titleId} ref={titleRef} tabIndex={-1}>{title}</h1>
-            {visibleState !== 'need-verification' && (
-              <p className="dsh-weixin-status" role="status">
-                {visibleState === 'waiting' && qr ? t('scanHint') : statusLabel}
-              </p>
-            )}
-            {(requestError || statusError || status.error) && (
-              <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
-            )}
-            {visibleState === 'waiting' && (
-              <div className="dsh-weixin-qr">
-                <div className="dsh-weixin-qr-frame">
-                  {qr
-                    ? <img src={qr} alt={t('qrAlt')} width={220} height={220} />
-                    : <p>{t('qrMissing')}</p>}
+            </>
+          ) : (
+            <div className="dsh-weixin-bind-flow">
+              <h2 ref={titleRef} tabIndex={-1}>{t('connectTitle')}</h2>
+              {visibleState !== 'need-verification' && (
+                <p className="dsh-weixin-status" role="status">
+                  {visibleState === 'waiting' && qr ? t('scanHint') : statusLabel}
+                </p>
+              )}
+              {(requestError || statusError || status.error) && (
+                <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
+              )}
+              {visibleState === 'waiting' && (
+                <div className="dsh-weixin-qr">
+                  <div className="dsh-weixin-qr-frame">
+                    {qr
+                      ? <img src={qr} alt={t('qrAlt')} width={220} height={220} />
+                      : <p>{t('qrMissing')}</p>}
+                  </div>
                 </div>
-              </div>
-            )}
-            {visibleState === 'need-verification' && (
-              <form className="dsh-weixin-verify" onSubmit={(event) => { event.preventDefault(); void call('verify', { code: verificationCode }) }}>
-                <div className="dsh-weixin-verify-controls">
-                  <input
-                    id={`${titleId}-code`}
-                    name="verificationCode"
-                    aria-label={t('verifyHint')}
-                    placeholder={t('verifyHint')}
-                    autoComplete="one-time-code"
-                    spellCheck={false}
-                    inputMode="numeric"
-                    maxLength={8}
-                    minLength={4}
-                    pattern="[0-9]{4,8}"
-                    value={verificationCode}
-                    onChange={(event) => setVerificationCode(event.currentTarget.value.replace(/\D/g, '').slice(0, 8))}
-                  />
+              )}
+              {visibleState === 'need-verification' && (
+                <form className="dsh-weixin-verify" onSubmit={(event) => { event.preventDefault(); void call('verify', { code: verificationCode }) }}>
+                  <div className="dsh-weixin-verify-controls">
+                    <input
+                      id={`${titleId}-code`}
+                      name="verificationCode"
+                      aria-label={t('verifyHint')}
+                      placeholder={t('verifyHint')}
+                      autoComplete="one-time-code"
+                      spellCheck={false}
+                      inputMode="numeric"
+                      maxLength={8}
+                      minLength={4}
+                      pattern="[0-9]{4,8}"
+                      value={verificationCode}
+                      onChange={(event) => setVerificationCode(event.currentTarget.value.replace(/\D/g, '').slice(0, 8))}
+                    />
+                    <button
+                      className="dsh-weixin-button dsh-weixin-button-primary"
+                      type="submit"
+                      disabled={pending !== null || !/^\d{4,8}$/.test(verificationCode)}
+                    >
+                      {pending === 'verify' ? t('working') : t('verify')}
+                    </button>
+                  </div>
+                </form>
+              )}
+              {(pending === 'refresh' || visibleState === 'waiting' || visibleState === 'disconnected' || visibleState === 'error') && (
+                <div className="dsh-weixin-actions">
                   <button
-                    className="dsh-weixin-button dsh-weixin-button-primary"
-                    type="submit"
-                    disabled={pending !== null || !/^\d{4,8}$/.test(verificationCode)}
+                    className="dsh-weixin-button dsh-weixin-button-quiet"
+                    type="button"
+                    disabled={pending !== null || !statusLoaded}
+                    onClick={() => { void refreshQr() }}
                   >
-                    {pending === 'verify' ? t('working') : t('verify')}
+                    {pending === 'refresh' ? t('working') : t('refreshQr')}
                   </button>
                 </div>
-              </form>
-            )}
-            {(pending === 'refresh' || visibleState === 'waiting' || visibleState === 'disconnected' || visibleState === 'error') && (
-              <div className="dsh-weixin-actions">
-                <button
-                  className="dsh-weixin-button dsh-weixin-button-quiet"
-                  type="button"
-                  disabled={pending !== null || !statusLoaded}
-                  onClick={() => { void refreshQr() }}
-                >
-                  {pending === 'refresh' ? t('working') : t('refreshQr')}
-                </button>
-              </div>
-            )}
-            {statusLoaded && activeLogin && visibleState !== 'waiting' && (
-              <div className="dsh-weixin-actions">
-                <button
-                  className="dsh-weixin-button dsh-weixin-button-quiet"
-                  type="button"
-                  disabled={pending !== null}
-                  onClick={() => { void call('cancel') }}
-                >
-                  {pending === 'cancel' ? t('working') : t('cancel')}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+              )}
+              {statusLoaded && activeLogin && visibleState !== 'waiting' && (
+                <div className="dsh-weixin-actions">
+                  <button
+                    className="dsh-weixin-button dsh-weixin-button-quiet"
+                    type="button"
+                    disabled={pending !== null}
+                    onClick={() => { void call('cancel') }}
+                  >
+                    {pending === 'cancel' ? t('working') : t('cancel')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div id={`${titleId}-panel-roles`} className="dsh-weixin-page-tabpanel" role="tabpanel"
+          aria-labelledby={`${titleId}-tab-roles`} tabIndex={0} hidden={activeTab !== 'roles'}>
+          {bound ? rolesVisited && (
+            <WeixinRolesPanel key={status.botId ?? 'weixin'} t={t} connection={connection} observedRoleId={status.activeRoleId} />
+          ) : statusLoaded ? (
+            <div className="dsh-weixin-roles-empty">
+              <p>{t('rolesNeedBinding')}</p>
+              <button type="button" className="dsh-weixin-button" onClick={() => selectTab('connection', true)}>
+                {t('goToConnection')}
+              </button>
+            </div>
+          ) : (
+            <p role={statusError ? 'alert' : 'status'}>{statusError ?? t('statusChecking')}</p>
+          )}
+        </div>
       </section>
     </div>
   )
