@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path'
 import { ExpiredCredentialError, getUpdates, sendText, sendTyping, typingTicket, type Auth, type InboundMessage } from './ilink.js'
 import { admitWeixinMessage } from './attachments.js'
 import { OwnerInteraction } from './owner.js'
+import { showsRoleAttribution, splitRoleAttribution } from './role-attribution.js'
 import { DEFAULT_ROLE_ID, readRoleSelection, roleNameKey, writeRoleSelection,
   type WeixinRole, type WeixinSettingsStore } from './settings.js'
 import { registerWeixinTools, type Destination } from './tools.js'
@@ -169,7 +170,7 @@ export async function runChats(
         const success = ['completed', 'max-tokens'].includes(event.data.reason.kind)
         const text = (success ? turn.text?.trim() : '这条消息未能处理，请检查 DSH 的模型设置后重试。')
         if (text) {
-          deliver(chat.sender, contextToken, text, turn.role, turn.scheduled)
+          deliver(chat.sender, contextToken, text, success ? turn.role : undefined, turn.scheduled)
         }
         break
       }
@@ -234,11 +235,9 @@ export async function runChats(
   function deliver(sender: string, token: string, text: string, role?: WeixinRole, scheduled = false): Promise<void> {
     const previous = outgoing.get(sender) ?? Promise.resolve()
     const delivery = previous.then(async () => {
-      const current = role && !scheduled
-        ? await readRoleSelection(ctx, auth, sender).catch(() => role.id)
-        : role?.id
-      const labeled = role && (scheduled || current !== role.id) ? `【${role.name}】\n${text}` : text
-      for (const chunk of splitText(labeled)) await sendText(auth, sender, chunk, token, signal)
+      const attributed = role && (scheduled || showsRoleAttribution(role, settings.roles.length))
+      const chunks = attributed ? splitRoleAttribution(role.name, text) : splitText(text)
+      for (const chunk of chunks) await sendText(auth, sender, chunk, token, signal)
     }).catch(() => {
       if (!signal.aborted) ctx.logger.warn('dsh-weixin: Weixin reply delivery failed')
     }).finally(() => {
@@ -289,7 +288,7 @@ export async function runChats(
     const chat = await openChat(sender, role.id)
     signal.throwIfAborted()
     if (chat.pending.size >= 20) {
-      void deliver(sender, contextToken, '待处理消息较多，请稍后重试。', role)
+      void deliver(sender, contextToken, '待处理消息较多，请稍后重试。')
     } else {
       const messageId = randomUUID() as UserMessage['id']
       chat.pending.set(messageId, contextToken)
@@ -375,9 +374,7 @@ export async function runChats(
       if (isOwner) {
         interaction.install(agentCtx, agent, () => {
           const target = destination()
-          const role = bySession.get(agent.id)?.turn?.role ?? getRole(roleId)
-          return target ? (text, requestSignal) => sendText(auth, target.to,
-            role.id === DEFAULT_ROLE_ID ? text : `【${role.name}】\n${text}`, target.contextToken, requestSignal) : undefined
+          return target ? (text, requestSignal) => sendText(auth, target.to, text, target.contextToken, requestSignal) : undefined
         })
       }
     }

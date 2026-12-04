@@ -1,5 +1,6 @@
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { formatRoleAttribution, showsRoleAttribution } from './role-attribution.js'
 
 const DEFAULT_ROLE = 'default'
 const NEW_ROLE = ''
@@ -13,6 +14,15 @@ export const roleEn = {
   roleNameRequired: 'Enter a role name.', roleNameTaken: 'This name is already in use.',
   roleNameInvalid: 'Use 1 to 32 characters for the role name.',
   rolePrompt: 'System prompt', rolePromptHint: 'Describe how this role should respond.',
+  rolePolish: 'Polish with AI', rolePolishCancel: 'Cancel', rolePolishing: 'Polishing the prompt…',
+  rolePolishPreview: 'Suggested prompt', rolePolishApply: 'Use suggestion', rolePolishDismiss: 'Discard suggestion',
+  rolePolishHint: 'Uses this role’s model. Save the role to keep the suggestion.',
+  rolePolishFailed: 'Could not polish the prompt. Check the model settings or try again.',
+  rolePolishEmpty: 'Enter a prompt to polish.', rolePolishUnchanged: 'The model returned the original prompt.',
+  rolePolishIncomplete: 'The model returned no complete suggestion. Try a shorter prompt or another model.',
+  rolePolishTooLong: 'The suggestion exceeds 8,000 characters. Try a shorter prompt.',
+  rolePolishBusy: 'Too many polish requests are running. Try again shortly.', rolePolishTimeout: 'The request timed out. Try again.',
+  roleReplyPreview: 'Weixin reply preview', roleReplySample: 'How can I help today?',
   roleModel: 'Model', roleDefaultModel: 'Follow DSH default', roleNoModels: 'Add models in DSH Settings.',
   roleReasoning: 'Reasoning effort', roleDefaultReasoning: 'Follow the model default',
   roleUnavailable: 'Currently unavailable',
@@ -37,6 +47,15 @@ export const roleZh: Record<RoleLocaleKey, string> = {
   roleNameRequired: '请输入角色名称。', roleNameTaken: '这个角色名称已被使用。',
   roleNameInvalid: '请使用 1 到 32 个有效字符作为角色名称。',
   rolePrompt: '系统提示词', rolePromptHint: '写下这个角色应当如何回复。',
+  rolePolish: 'AI 润色', rolePolishCancel: '取消润色', rolePolishing: '正在润色提示词…',
+  rolePolishPreview: '润色建议', rolePolishApply: '采用建议', rolePolishDismiss: '舍弃建议',
+  rolePolishHint: '使用此角色所选的模型，采用后仍需保存角色。',
+  rolePolishFailed: '暂时无法润色提示词。请检查模型设置，或稍后重试。',
+  rolePolishEmpty: '请先输入要润色的提示词。', rolePolishUnchanged: '模型返回的内容与原提示词一致。',
+  rolePolishIncomplete: '模型没有返回完整的建议。可缩短提示词或换一个模型重试。',
+  rolePolishTooLong: '润色建议超过 8000 个字符，请缩短提示词后重试。',
+  rolePolishBusy: '正在处理的润色请求较多，请稍后重试。', rolePolishTimeout: '润色超时，请重试。',
+  roleReplyPreview: '微信回复预览', roleReplySample: '今天想聊些什么？',
   roleModel: '模型', roleDefaultModel: '跟随 DSH 默认模型', roleNoModels: '在 DSH 设置中添加可用模型。',
   roleReasoning: '推理强度', roleDefaultReasoning: '跟随模型默认设置',
   roleUnavailable: '暂不可用',
@@ -95,9 +114,16 @@ interface PanelProps {
   t: (key: RoleLocaleKey) => string
 }
 
+type PolishState = { phase: 'loading' } | { phase: 'ready'; prompt: string }
+  | { phase: 'error'; message: RoleLocaleKey } | { phase: 'unchanged' }
+
 export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) {
   const headingId = useId()
   const nameInput = useRef<HTMLInputElement>(null)
+  const promptInput = useRef<HTMLTextAreaElement>(null)
+  const polishButton = useRef<HTMLButtonElement>(null)
+  const polishPreview = useRef<HTMLDivElement>(null)
+  const polishRequest = useRef<AbortController | null>(null)
   const rolePicker = useRef<HTMLSelectElement>(null)
   const focusNewRole = useRef(false)
   const controller = useRef<AbortController | null>(null)
@@ -110,10 +136,13 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   const [error, setError] = useState<RoleLocaleKey | null>(null)
   const [notice, setNotice] = useState<RoleLocaleKey | null>(null)
   const [nameTouched, setNameTouched] = useState(false)
+  const [polish, setPolish] = useState<PolishState | null>(null)
 
   useEffect(() => {
     const abort = new AbortController()
     controller.current = abort
+    polishRequest.current = null
+    setPolish(null)
     setError(null)
     void connection.rpc.call('/api', 'dsh-weixin/settings', {}, abort.signal).then(result => {
       if (abort.signal.aborted) return
@@ -134,6 +163,10 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   }, [observedRoleId])
 
   useEffect(() => {
+    if (polish?.phase === 'ready' && document.activeElement === polishButton.current) polishPreview.current?.focus()
+  }, [polish])
+
+  useEffect(() => {
     if (selectedId === NEW_ROLE && focusNewRole.current) {
       focusNewRole.current = false
       nameInput.current?.focus({ preventScroll: true })
@@ -149,8 +182,12 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   const nameError = !normalizedName ? 'roleNameRequired' : page?.roles.some(role =>
     role.id !== selectedId && nameKey(role.name) === normalizedName) ? 'roleNameTaken' : undefined
   const dirty = selectedRole === undefined || differs(draft, selectedRole)
+  const previewRole = { ...draft, id: selectedId, name: draft.name.normalize('NFKC').trim() }
+  const replySample = previewRole.name && showsRoleAttribution(previewRole, page?.roles.length ?? 0)
+    ? formatRoleAttribution(previewRole.name, t('roleReplySample')) : t('roleReplySample')
 
   function select(id: string): void {
+    resetPolish()
     setSelectedId(id)
     setNameTouched(false)
     setError(null)
@@ -167,6 +204,7 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
   }
 
   function change(patch: Partial<RoleDraft>): void {
+    resetPolish()
     setDrafts(value => ({ ...value, [selectedId]: { ...draft, ...patch } }))
     setError(null)
     setNotice(null)
@@ -174,6 +212,39 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
 
   function clearDraft(id: string): void {
     setDrafts(value => Object.fromEntries(Object.entries(value).filter(([key]) => key !== id)))
+  }
+
+  function resetPolish(): void {
+    polishRequest.current?.abort()
+    polishRequest.current = null
+    setPolish(null)
+  }
+
+  async function polishPrompt(): Promise<void> {
+    const panelSignal = controller.current?.signal
+    if (!panelSignal || panelSignal.aborted || polishRequest.current || pending || !draft.prompt.trim()) return
+    const abort = new AbortController()
+    const signal = AbortSignal.any([panelSignal, abort.signal])
+    polishRequest.current = abort
+    setPolish({ phase: 'loading' })
+    try {
+      const result = await connection.rpc.call('/api', 'dsh-weixin/role-polish', {
+        name: draft.name, prompt: draft.prompt, model: draft.model,
+      }, signal)
+      if (signal.aborted) return
+      const suggestion = result.ok && typeof result.value === 'object' && result.value !== null && 'prompt' in result.value
+        ? result.value.prompt : undefined
+      if (typeof suggestion === 'string' && suggestion.trim() && suggestion.length <= MAX_PROMPT_LENGTH) {
+        setPolish(suggestion.trim() === draft.prompt.trim() ? { phase: 'unchanged' } : { phase: 'ready', prompt: suggestion })
+      } else {
+        const message = result.ok ? 'rolePolishFailed' : roleErrors.get(result.error?.code ?? '') ?? 'rolePolishFailed'
+        setPolish({ phase: 'error', message })
+      }
+    } catch {
+      if (!signal.aborted) setPolish({ phase: 'error', message: 'rolePolishFailed' })
+    } finally {
+      if (polishRequest.current === abort) polishRequest.current = null
+    }
   }
 
   async function save(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -184,7 +255,8 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
       return
     }
     const signal = controller.current?.signal
-    if (!signal || pending) return
+    if (!signal || pending || polishRequest.current) return
+    resetPolish()
     setPending('save')
     setError(null)
     setNotice(null)
@@ -214,7 +286,7 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
 
   async function activate(): Promise<void> {
     const signal = controller.current?.signal
-    if (!signal || !selectedRole || pending) return
+    if (!signal || !selectedRole || pending || polishRequest.current) return
     setPending('switch')
     setError(null)
     setNotice(null)
@@ -268,22 +340,60 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
                   </p>
                 )}
               </div>
-              <label>
-                {t('roleName')}
-                <input ref={nameInput} value={draft.name} maxLength={MAX_NAME_LENGTH} disabled={pending !== null}
-                  aria-invalid={nameTouched && Boolean(nameError)}
-                  aria-describedby={nameTouched && nameError ? headingId + '-name-error' : undefined}
-                  placeholder={t('roleNameHint')} onBlur={() => setNameTouched(true)}
-                  onChange={event => change({ name: event.currentTarget.value })} />
-              </label>
-              {nameTouched && nameError && <p role="alert" className="dswx-role-error" id={headingId + '-name-error'}>{t(nameError)}</p>}
-              <label>
-                {t('rolePrompt')}
-                <textarea value={draft.prompt} maxLength={MAX_PROMPT_LENGTH} disabled={pending !== null}
+              <div className="dswx-role-identity">
+                <div>
+                  <label>
+                    {t('roleName')}
+                    <input ref={nameInput} value={draft.name} maxLength={MAX_NAME_LENGTH} disabled={pending !== null}
+                      aria-invalid={nameTouched && Boolean(nameError)}
+                      aria-describedby={nameTouched && nameError ? headingId + '-name-error' : undefined}
+                      placeholder={t('roleNameHint')} onBlur={() => setNameTouched(true)}
+                      onChange={event => change({ name: event.currentTarget.value })} />
+                  </label>
+                  {nameTouched && nameError && <p role="alert" className="dswx-role-error" id={headingId + '-name-error'}>{t(nameError)}</p>}
+                </div>
+                <figure className="dswx-role-reply">
+                  <figcaption>{t('roleReplyPreview')}</figcaption>
+                  <p>{replySample}</p>
+                </figure>
+              </div>
+              <div className="dswx-role-prompt">
+                <div className="dswx-role-prompt-heading">
+                  <label htmlFor={headingId + '-prompt'}>{t('rolePrompt')}</label>
+                  <button ref={polishButton} type="button" className="dsh-weixin-button dsh-weixin-button-quiet dswx-role-polish"
+                    disabled={pending !== null || !draft.prompt.trim()}
+                    onClick={polish?.phase === 'loading' ? resetPolish : () => { void polishPrompt() }}>
+                    {t(polish?.phase === 'loading' ? 'rolePolishCancel' : 'rolePolish')}
+                  </button>
+                </div>
+                <textarea id={headingId + '-prompt'} ref={promptInput}
+                  value={draft.prompt} maxLength={MAX_PROMPT_LENGTH} disabled={pending !== null}
                   aria-describedby={headingId + '-count'} placeholder={t('rolePromptHint')}
                   onChange={event => change({ prompt: event.currentTarget.value })} />
-              </label>
-              <p className="dswx-role-count" id={headingId + '-count'}>{draft.prompt.length} / {MAX_PROMPT_LENGTH}</p>
+                <p className="dswx-role-count" id={headingId + '-count'}>{draft.prompt.length} / {MAX_PROMPT_LENGTH}</p>
+                {polish?.phase === 'loading' && <p role="status">{t('rolePolishing')}</p>}
+                {polish?.phase === 'unchanged' && <p role="status">{t('rolePolishUnchanged')}</p>}
+                {polish?.phase === 'error' && <p role="alert" className="dswx-role-error">{t(polish.message)}</p>}
+                {polish?.phase === 'ready' && (
+                  <div className="dswx-role-suggestion" ref={polishPreview} tabIndex={-1} role="group"
+                    aria-labelledby={headingId + '-polish-title'}>
+                    <strong id={headingId + '-polish-title'}>{t('rolePolishPreview')}</strong>
+                    <div className="dswx-role-suggestion-text" role="region" tabIndex={0}
+                      aria-labelledby={headingId + '-polish-title'}>{polish.prompt}</div>
+                    <small>{t('rolePolishHint')}</small>
+                    <div className="dswx-role-actions">
+                      <button type="button" className="dsh-weixin-button" onClick={() => {
+                        change({ prompt: polish.prompt })
+                        promptInput.current?.focus({ preventScroll: true })
+                      }}>{t('rolePolishApply')}</button>
+                      <button type="button" className="dsh-weixin-button dsh-weixin-button-quiet" onClick={() => {
+                        resetPolish()
+                        polishButton.current?.focus({ preventScroll: true })
+                      }}>{t('rolePolishDismiss')}</button>
+                    </div>
+                  </div>
+                )}
+              </div>
               <div className="dswx-role-model-fields">
                 <label>
                   {t('roleModel')}
@@ -321,11 +431,11 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
               {error && <p role="alert" className="dswx-role-error">{t(error)}</p>}
               {notice && <p role="status">{t(notice)}</p>}
               <div className="dswx-role-actions">
-                <button type="submit" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending !== null || !dirty}>
+                <button type="submit" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending !== null || polish?.phase === 'loading' || !dirty}>
                   {t(pending === 'save' ? 'roleSaving' : selectedRole ? 'roleSave' : 'roleCreate')}
                 </button>
                 {!dirty && selectedRole && activeId !== null && selectedRole.id !== activeId && (
-                  <button type="button" className="dsh-weixin-button" disabled={pending !== null} onClick={() => { void activate() }}>
+                  <button type="button" className="dsh-weixin-button" disabled={pending !== null || polish?.phase === 'loading'} onClick={() => { void activate() }}>
                     {t(pending === 'switch' ? 'roleSwitching' : 'roleUse')}
                   </button>
                 )}
@@ -363,6 +473,11 @@ const roleErrors = new Map<string, RoleLocaleKey>([
   ['dsh-weixin/settings-reasoning-unavailable', 'roleReasoningUnavailable'],
   ['dsh-weixin/settings-model-check', 'roleModelCheck'],
   ['dsh-weixin/settings-switch-unavailable', 'roleSwitchUnavailable'],
+  ['dsh-weixin/settings-prompt-empty', 'rolePolishEmpty'],
+  ['dsh-weixin/settings-polish-empty', 'rolePolishIncomplete'],
+  ['dsh-weixin/settings-polish-too-long', 'rolePolishTooLong'],
+  ['dsh-weixin/settings-polish-busy', 'rolePolishBusy'],
+  ['dsh-weixin/settings-polish-timeout', 'rolePolishTimeout'],
 ])
 
 function roleError(code: string | undefined): RoleLocaleKey {
@@ -420,6 +535,16 @@ const roleStyles = `
     max-width: 100%; margin-bottom: 6px; color: var(--role-muted); font-size: 12px;
   }
   .dswx-role-current strong { color: var(--dsw-alias-label-primary, #1f2329); overflow-wrap: anywhere; }
+  .dswx-role-identity { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px 20px; }
+  .dswx-role-reply { display: grid; align-content: start; gap: 6px; min-width: 0; margin: 0; }
+  .dswx-role-reply figcaption { color: var(--role-muted); font-size: 12px; }
+  .dswx-role-reply p { width: fit-content; max-width: 100%; padding: 8px 12px; border-radius: 3px 12px 12px 12px; background: var(--role-rail); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.4; }
+  .dswx-role-prompt { display: grid; gap: 6px; min-width: 0; }
+  .dswx-role-prompt-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dsh-weixin-panel .dswx-role-prompt .dswx-role-polish { color: var(--role-accent); }
+  .dswx-role-suggestion { display: grid; gap: 8px; min-width: 0; margin-top: 4px; border: 1px solid var(--role-border); border-inline-start: 2px solid var(--role-accent); border-radius: 8px; padding: 12px 14px; background: var(--role-rail); font-size: 13px; }
+  .dswx-role-suggestion-text { max-height: 240px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+  .dswx-role-suggestion:focus-visible, .dswx-role-suggestion-text:focus-visible { outline: 2px solid var(--role-accent); outline-offset: 2px; }
   .dswx-role-editor label { display: grid; gap: 6px; min-width: 0; font-size: 13px; font-weight: 600; }
   .dswx-role-editor :is(input, textarea, select) { width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid var(--role-border); border-radius: 8px; color: inherit; background: var(--role-surface); font: inherit; font-weight: 400; }
   .dswx-role-editor textarea { min-height: 120px; line-height: 1.5; resize: vertical; }
@@ -427,7 +552,7 @@ const roleStyles = `
   .dswx-role-editor :is(input, textarea, select):focus-visible { outline: 2px solid var(--role-accent); outline-offset: 2px; }
   .dswx-role-editor [aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary, #c62828); }
   .dswx-role-editor small, .dswx-role-count { color: var(--role-muted); font-size: 12px; font-weight: 400; }
-  .dsh-weixin-roles .dswx-role-count { margin-top: -7px; text-align: end; }
+  .dsh-weixin-roles .dswx-role-count { text-align: end; }
   .dswx-role-model-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
   .dswx-role-error { color: var(--dsw-alias-state-error-primary, #c62828); font-size: 13px; }
   .dswx-role-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }

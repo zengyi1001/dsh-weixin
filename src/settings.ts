@@ -8,7 +8,7 @@ import type { Auth } from './ilink.js'
 const SETTINGS_KEY = 'dsh-weixin/channel-settings' as CredentialKey
 const ROLE_SETTINGS_KEY = 'dsh-weixin/role-settings' as CredentialKey
 const ROLE_SELECTION_KEY = 'dsh-weixin/role-selection' as CredentialKey
-const MAX_PROMPT_LENGTH = 8_000
+export const MAX_PROMPT_LENGTH = 8_000
 export const DEFAULT_ROLE_ID = 'default'
 
 export interface WeixinSettings {
@@ -220,6 +220,17 @@ function parseSettings(payload: unknown): WeixinSettings {
   const selection: ModelSelection = { provider, model: modelId }
   if (reasoningEffort !== undefined) selection.reasoningEffort = reasoningEffort as ModelSelection['reasoningEffort']
   return { prompt, model: selection }
+}
+
+export function parsePolishInput(payload: unknown): { name: string; prompt: string; model: Readonly<ModelSelection> | null } {
+  const input = asRecord(payload)
+  if (typeof input.name !== 'string') throw new SettingsError('润色请求格式无效。', 'polish-failed')
+  const name = input.name.normalize('NFKC').trim()
+  if (name.length > 32 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+    throw new SettingsError('角色名称最多 32 个字符，且不能包含控制字符。', 'name-invalid')
+  }
+  const settings = parseSettings(input)
+  return { name, prompt: settings.prompt, model: settings.model }
 }
 
 function isModelId(value: unknown): value is string {

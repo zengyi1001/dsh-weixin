@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { Auth } from './ilink.js';
+export declare const MAX_PROMPT_LENGTH = 8000;
 export declare const DEFAULT_ROLE_ID = "default";
 export interface WeixinSettings {
     readonly prompt: string;
@@ -44,4 +45,9 @@ export declare class WeixinSettingsStore {
     save(payload: unknown, signal: AbortSignal): Promise<WeixinRole>;
     private validateModel;
 }
+export declare function parsePolishInput(payload: unknown): {
+    name: string;
+    prompt: string;
+    model: Readonly<ModelSelection> | null;
+};
 export {};

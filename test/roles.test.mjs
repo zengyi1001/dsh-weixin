@@ -159,6 +159,9 @@ test('keeps legacy settings and history under the default role and isolates A �
   assert.ok(replies.some(reply => reply.text.includes('• 默认（当前）')))
   assert.ok(replies.some(reply => reply.text.includes('当前角色是「Writer」')))
   assert.ok(replies.some(reply => reply.text.includes('找不到这个角色')))
+  assert.ok(replies.some(reply => reply.text === '「默认」\n\nReceived: A first'))
+  assert.ok(replies.some(reply => reply.text === '「Writer」\n\nReceived: B first'))
+  assert.ok(replies.some(reply => reply.text === '「默认」\n\nReceived: A again'))
   assert.equal(await readRoleSelection(ctx, auth, 'alice'), roleB.id)
   assert.equal(await readRoleSelection(ctx, auth, 'bob'), DEFAULT_ROLE_ID)
 
@@ -170,6 +173,7 @@ test('keeps legacy settings and history under the default role and isolates A �
   assert.deepEqual(turns.at(-1).history, ['B first'])
   assert.equal(turns.at(-1).prompt, 'Edited role B.')
   assert.ok(replies.some(reply => reply.text.includes('当前角色是「Editor」')))
+  assert.ok(replies.some(reply => reply.text === '「Editor」\n\nReceived: B after restart'))
   assert.deepEqual(records.get('dsh-weixin/channel-settings').payload, legacy)
 })
 
@@ -214,5 +218,5 @@ test('a saved schedule resumes the role that created it even after switching rol
   assert.deepEqual(turns[0].history, ['Report role history'])
   assert.equal(turns[0].prompt, 'Report only.')
   assert.deepEqual(turns[0].selection, model)
-  assert.ok(replies.some(reply => reply.text === '【Reporter】\nReceived: Run report'))
+  assert.ok(replies.some(reply => reply.text === '「Reporter」\n\nReceived: Run report'))
 })

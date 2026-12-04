@@ -7,13 +7,14 @@ import QRCode from 'qrcode'
 import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
 import { bind, ExpiredCredentialError, sendText, type Auth } from './ilink.js'
 import { sendAttachment } from './media.js'
-import { DEFAULT_ROLE_ID, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
+import { polishPrompt } from './prompt-polish.js'
+import { DEFAULT_ROLE_ID, parsePolishInput, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
 
 const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
 const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use'] as const
+const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish'] as const
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 type Action = typeof ACTIONS[number]
 
@@ -34,7 +35,7 @@ interface RolesPage extends SettingsPage {
   activeRoleId: string | null
 }
 
-type ActionResult = BindingStatus | RolesPage | WeixinRole | { activeRoleId: string }
+type ActionResult = BindingStatus | RolesPage | WeixinRole | { activeRoleId: string } | { prompt: string }
 
 interface Binding {
   abort: AbortController
@@ -344,6 +345,10 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         }
         await writeRoleSelection(ctx, auth, auth.ownerId, roleId)
         return { activeRoleId: roleId }
+      }
+      case 'role-polish': {
+        const input = parsePolishInput(payload)
+        return polishPrompt(ctx, input, AbortSignal.any([lifetime.signal, requestSignal]))
       }
     }
     return status
