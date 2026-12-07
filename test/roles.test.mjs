@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { runChats } from '../lib/src/chat.js'
 import { DEFAULT_ROLE_ID, WeixinSettingsStore, readRoleSelection, writeRoleSelection } from '../lib/src/settings.js'
+import { SqliteChannelStore } from '../lib/src/channel/store.js'
+import { DeliveryQueue } from '../lib/src/channel/delivery.js'
 
 const auth = { token: 'fixture-token', botId: 'fixture-bot', ownerId: 'alice' }
 const model = { provider: 'fixture', model: 'test-model', reasoningEffort: 'high' }
@@ -15,6 +17,7 @@ const accountKey = `dsh-weixin/account-${createHash('sha256').update(auth.botId)
 function makeFixture() {
   const records = new Map()
   const histories = new Map()
+  const sessionEvents = new Map()
   const events = new Map()
   const turns = []
   const replies = []
@@ -23,7 +26,17 @@ function makeFixture() {
       readRecord: async key => records.get(key),
       modifyRecord: async (key, update) => {
         const updated = await update(records.get(key))
-        if (updated) records.set(key, updated)
+        if (updated) {
+          // DSH's credential store rejects null-prototype objects instead of
+          // silently normalizing them as JSON.stringify would.
+          JSON.stringify(updated, (_key, value) => {
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              assert.equal(Object.getPrototypeOf(value), Object.prototype)
+            }
+            return value
+          })
+          records.set(key, updated)
+        }
         return updated
       },
     },
@@ -60,11 +73,13 @@ function makeFixture() {
     const history = histories.get(id)
     const agent = {
       id,
+      session: { snapshotEvents: () => sessionEvents.get(id) ?? [] },
       model: { select: next => { selection = next } },
       followup(message) {
         const turn = history.length + 1
         emit('session/event', { id }, { type: 'turn/start', data: { turn } })
         emit('agent/inbox/claimed', { agent, message, turn })
+        emit('session/event', { id }, { type: 'user/message', data: message })
         const text = message.content[0].text
         turns.push({ id, text, history: [...history], selection, prompt: prompt() })
         history.push(text)
@@ -83,7 +98,7 @@ function makeFixture() {
   }
 
   const settings = new WeixinSettingsStore(ctx)
-  return { ctx, settings, records, histories, events, turns, replies }
+  return { ctx, settings, records, histories, sessionEvents, events, turns, replies }
 }
 
 const inbound = (id, text, sender = 'alice') => ({
@@ -91,7 +106,7 @@ const inbound = (id, text, sender = 'alice') => ({
   item_list: [{ type: 1, text_item: { text } }],
 })
 
-async function run(fixture, batches, options = {}, beforeStop) {
+async function run(fixture, batches, options = {}, beforeStop, runOptions) {
   const originalFetch = globalThis.fetch
   const originalHome = process.env.DSH_HOME
   const home = await mkdtemp(join(tmpdir(), 'weixin-role-test-'))
@@ -107,7 +122,7 @@ async function run(fixture, batches, options = {}, beforeStop) {
     }
     if (url.pathname === '/ilink/bot/sendmessage') {
       const { msg } = JSON.parse(request.body)
-      fixture.replies.push({ to: msg.to_user_id, text: msg.item_list[0].text_item.text })
+      fixture.replies.push({ to: msg.to_user_id, text: msg.item_list[0].text_item.text, token: msg.context_token })
     } else {
       assert.equal(url.pathname, '/ilink/bot/getconfig')
     }
@@ -116,7 +131,7 @@ async function run(fixture, batches, options = {}, beforeStop) {
   try {
     await runChats(fixture.ctx, auth, controller.signal, {
       ownerInteractions: false, ownerScheduledPush: false, ...options,
-    }, fixture.settings)
+    }, fixture.settings, runOptions)
   } finally {
     globalThis.fetch = originalFetch
     if (originalHome === undefined) delete process.env.DSH_HOME
@@ -124,6 +139,93 @@ async function run(fixture, batches, options = {}, beforeStop) {
     await rm(home, { recursive: true })
   }
 }
+
+test('ClawBot uses the shared inbox and delivery queue without mixing senders or role history', async t => {
+  const fixture = makeFixture()
+  const { ctx, settings, turns, replies, records, histories } = fixture
+  const store = await SqliteChannelStore.open(':memory:')
+  const delivery = new DeliveryQueue(store)
+  t.after(() => store.close())
+  records.set('dsh-weixin/channel-settings', { kind: 'grant', payload: { prompt: 'Use role A.', model: null } })
+  await settings.load()
+  const roleB = await settings.save({ name: 'Writer', prompt: 'Use role B.', model }, new AbortController().signal)
+  records.set(accountKey, { kind: 'grant', payload: { cursor: '', seen: [], sessions: { alice: 'legacy-owner' } } })
+  histories.set('legacy-owner', ['Legacy owner history'])
+
+  await run(fixture, [
+    [inbound(101, '/use Writer'), inbound(102, 'Owner while B'), inbound(103, '/use 默认'), inbound(104, 'Owner back on A')],
+    [inbound(105, 'Other sender', 'bob')],
+  ], {}, async () => {
+    const deadline = Date.now() + 500
+    while (replies.filter(reply => reply.text.includes('Received:')).length < 3) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for ClawBot replies')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    await delivery.settle()
+  }, { builtinInbox: { store, delivery, bindingEpoch: 'fixture-epoch' } })
+
+  assert.equal(store.hasInbound({ bindingEpoch: 'fixture-epoch', peerId: 'alice', messageId: '102' }), true)
+  assert.equal(store.hasInbound({ bindingEpoch: 'fixture-epoch', peerId: 'alice', messageId: '104' }), true)
+  assert.equal(store.hasInbound({ bindingEpoch: 'fixture-epoch', peerId: 'bob', messageId: '105' }), true)
+  assert.equal(turns.length, 3)
+  const byText = new Map(turns.map(turn => [turn.text, turn]))
+  assert.equal(byText.get('Other sender').prompt, 'Use role A.')
+  assert.notEqual(byText.get('Other sender').id, 'legacy-owner')
+  assert.equal(byText.get('Owner while B').prompt, 'Use role B.')
+  assert.equal(byText.get('Owner back on A').id, 'legacy-owner')
+  assert.ok(replies.some(reply => reply.to === 'bob' && reply.token === 'context-bob' && reply.text.includes('Other sender')))
+  assert.ok(replies.some(reply => reply.to === 'alice' && reply.token === 'context-alice' && reply.text.includes('Owner while B')))
+  assert.equal(records.get(accountKey).payload.sessions.alice, 'legacy-owner')
+  assert.deepEqual(histories.get('legacy-owner'), ['Legacy owner history', 'Owner back on A'])
+  assert.ok(replies.some(reply => reply.to === 'alice' && reply.text.includes('已切换到「Writer」')))
+  assert.ok(replies.some(reply => reply.to === 'alice' && reply.text.includes('已切换到「默认」')))
+  assert.equal(await readRoleSelection(ctx, auth, 'alice'), DEFAULT_ROLE_ID)
+  assert.equal(await readRoleSelection(ctx, auth, 'bob'), DEFAULT_ROLE_ID)
+  assert.equal(roleB.name, 'Writer')
+})
+
+test('ClawBot recovers an already completed DSH turn without prompting the model again', async t => {
+  const fixture = makeFixture()
+  const { records, histories, sessionEvents, turns, replies } = fixture
+  const store = await SqliteChannelStore.open(':memory:')
+  const delivery = new DeliveryQueue(store)
+  t.after(() => store.close())
+  const bindingEpoch = 'recover-binding'
+  const peerId = 'alice'
+  const requestId = 'request-before-restart'
+  const sessionId = 'stored-session'
+  const content = [{ type: 'text', text: 'Already evaluated' }]
+  records.set(accountKey, { kind: 'grant', payload: { cursor: '', seen: [], sessions: { [peerId]: sessionId },
+    inboxContexts: { epoch: bindingEpoch, peers: { [peerId]: { token: 'context-alice', updatedAt: Date.now() } } } } })
+  histories.set(sessionId, ['Already evaluated'])
+  sessionEvents.set(sessionId, [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { id: requestId, content } },
+    { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'Recovered answer' }] } } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ])
+  const interactionId = createHash('sha256').update(JSON.stringify(['dsh-weixin:clawbot', bindingEpoch, peerId])).digest('hex')
+  assert.ok(store.enqueueInbound({ bindingEpoch, peerId, messageId: 'old-message', requestId, interactionId,
+    targetId: 'dsh-weixin:clawbot', payload: { roleId: DEFAULT_ROLE_ID, content } }).accepted)
+  store.createOutbound({ deliveryId: 'queued-before-restart', bindingEpoch, peerId, consumerId: 'dsh-weixin',
+    idempotencyKey: `clawbot:${requestId}:0`, partCount: 1,
+    contentHash: createHash('sha256').update(JSON.stringify([['Recovered answer'], null])).digest('hex'),
+  })
+  store.recoverOutboundAfterRestart()
+  assert.equal(store.getOutbound('queued-before-restart').status, 'blocked')
+
+  await run(fixture, [], {}, async () => {
+    const deadline = Date.now() + 500
+    while (!replies.length) {
+      assert.ok(Date.now() < deadline, 'the completed reply was not recovered')
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    await delivery.settle()
+  }, { builtinInbox: { store, delivery, bindingEpoch } })
+  assert.equal(turns.length, 0)
+  assert.deepEqual(replies, [{ to: peerId, text: 'Recovered answer', token: 'context-alice' }])
+  assert.equal(store.getOutbound('queued-before-restart').status, 'accepted')
+})
 
 test('keeps legacy settings and history under the default role and isolates A → B → A', async () => {
   const fixture = makeFixture()

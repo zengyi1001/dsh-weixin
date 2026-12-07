@@ -8,7 +8,7 @@ import { constants } from 'node:fs'
 import { link, open, realpath, stat, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { sendAttachment } from './media.js'
+import { sendAttachment, type Attachment } from './media.js'
 import type { Auth } from './ilink.js'
 
 const SEND_LIMIT = 16 * 1024 * 1024
@@ -36,6 +36,7 @@ export function registerWeixinTools(
   workspace?: string,
   schedulePush = false,
   scheduledTurn: () => boolean = () => false,
+  queueAttachment?: (destination: Destination, attachment: Attachment, signal: AbortSignal, callId: string) => Promise<boolean>,
 ): void {
   const names = new Set<string>()
   ctx.tools.restrict({ allow: [] })
@@ -71,7 +72,7 @@ export function registerWeixinTools(
       const name = filename(args.name)
       const text = stringArg(args.content, TEXT_LIMIT)
       if (!/\.(txt|md|csv|json)$/iu.test(name)) throw new Error('Use a .txt, .md, .csv or .json filename')
-      await sendAttachment(auth, requireDestination(), { name, bytes: Buffer.from(text), mime: 'text/plain' }, signalOf(exec))
+      await sendFile({ name, bytes: Buffer.from(text), mime: 'text/plain' }, exec)
       return `Sent ${name}.`
     })
 
@@ -141,7 +142,7 @@ export function registerWeixinTools(
       await approve(exec, `把指定工作目录中的 ${path} 发给扫码绑定的本人。`, signal)
       const bytes = await readWorkspaceFile(workspace, path, SEND_LIMIT, signal)
       const name = filename(basename(path))
-      await sendAttachment(auth, requireDestination(), { name, bytes, mime: mimeForName(name) }, signal)
+      await sendFile({ name, bytes, mime: mimeForName(name) }, exec)
       return `Sent ${name}.`
     })
 
@@ -154,6 +155,13 @@ export function registerWeixinTools(
 
   function signalOf(exec: ToolRunContext): AbortSignal {
     return AbortSignal.any([lifetime, exec.signal])
+  }
+
+  async function sendFile(attachment: Attachment, exec: ToolRunContext): Promise<void> {
+    const target = requireDestination()
+    const signal = signalOf(exec)
+    if (await queueAttachment?.(target, attachment, signal, exec.callId)) return
+    await sendAttachment(auth, target, attachment, signal)
   }
 
   async function approve(exec: ToolRunContext, reason: string, signal: AbortSignal): Promise<void> {

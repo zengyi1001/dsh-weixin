@@ -1,0 +1,575 @@
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import type {
+  AccessSpec, ChannelPermission, DeliveryReceipt, DeliveryStatus, ReplyWaitReceipt, RouteTarget,
+} from './contract.js'
+import type { ConsumerSpec } from './contract.js'
+
+export type AccessRequestStatus = 'pending' | 'approved' | 'denied' | 'revoked'
+export type ReplyWaitStatus = ReplyWaitReceipt['status']
+export type ReceivePermission = Extract<ChannelPermission, 'inbound.explicit' | 'inbound.auto'>
+
+export interface AccessRequestInput {
+  requestId: string
+  consumerId: string
+  targetId?: string
+  spec: AccessSpec
+  createdAt?: number
+}
+export interface AccessRequestRecord extends AccessRequestInput {
+  status: AccessRequestStatus
+  decidedAt?: number
+}
+export interface AccessRequestQuery { consumerId?: string; bindingEpoch?: string; status?: AccessRequestStatus }
+export interface GrantInput {
+  consumerId: string
+  targetId?: string
+  bindingEpoch: string
+  permission: ChannelPermission
+  grantedAt?: number
+}
+export interface InboundClaim { bindingEpoch: string; peerId: string; messageId: string; requestId: string; waitId?: string }
+/** Durable inbound work. `interactionId` is the conversation alias used for FIFO ordering. */
+export interface InboxRecord {
+  inboxId: string
+  bindingEpoch: string
+  peerId: string
+  targetId: string
+  interactionId: string
+  accessVersion?: string
+  receivePermission?: ReceivePermission
+  messageId: string
+  requestId: string
+  payload: unknown
+  attempts: number
+  availableAt: number
+  leaseOwner?: string
+  leaseUntil?: number
+}
+export interface OutboundInput {
+  deliveryId: string
+  bindingEpoch: string
+  consumerId: string
+  peerId: string
+  idempotencyKey: string
+  contentHash: string
+  partCount: number
+  createdAt?: number
+}
+export interface OutboundRecord extends OutboundInput { receipt: DeliveryReceipt }
+export interface OutboundQuery { bindingEpoch?: string; consumerId?: string }
+export type CreateOutboundResult = { kind: 'created' | 'existing' | 'conflict'; receipt: DeliveryReceipt }
+export interface ReplyWaitInput {
+  waitId: string
+  interactionId: string
+  bindingEpoch: string
+  peerId: string
+  targetId: string
+  prompt: import('./contract.js').ReplyPrompt & { routing?: { accessVersion: string; permission: 'inbound.explicit' | 'inbound.auto' } }
+  expiresAt: number
+  createdAt?: number
+}
+export interface ReplyWaitRecord extends ReplyWaitInput { status: ReplyWaitStatus; answeredAt?: number }
+
+const now = () => Date.now()
+const json = (value: unknown) => JSON.stringify(value)
+const MAX_INBOX_AGE_MS = 24 * 60 * 60_000
+const MAX_INBOX_ATTEMPTS = 6
+const MAX_ACTIVE_INBOX_ITEMS = 100
+
+/**
+ * Durable channel metadata store. The SQLite module is loaded only by `open`,
+ * so importing the channel contract remains safe on older Node 22 runtimes.
+ */
+export class SqliteChannelStore {
+  private constructor(private readonly db: DatabaseSync) {}
+
+  static async open(path: string): Promise<SqliteChannelStore> {
+    const { DatabaseSync } = await import('node:sqlite')
+    const store = new SqliteChannelStore(new DatabaseSync(path))
+    try {
+      store.migrate()
+      return store
+    } catch (error) {
+      store.close()
+      throw error
+    }
+  }
+
+  close(): void { this.db.close() }
+
+  private migrate(): void {
+    const version = this.db.prepare('PRAGMA user_version').get() as { user_version: number }
+    if (version.user_version > 2) throw new Error(`Unsupported channel database version ${version.user_version}`)
+    this.db.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS consumers (
+        consumer_id TEXT PRIMARY KEY, spec_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS targets (
+        target_id TEXT PRIMARY KEY, consumer_id TEXT, target_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS targets_consumer ON targets(consumer_id);
+      CREATE TABLE IF NOT EXISTS inbox_capabilities (
+        target_id TEXT PRIMARY KEY, access_version TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS access_requests (
+        request_id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, target_id TEXT, binding_epoch TEXT NOT NULL,
+        spec_json TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS grants (
+        grant_id INTEGER PRIMARY KEY, consumer_id TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', binding_epoch TEXT NOT NULL,
+        permission TEXT NOT NULL, granted_at INTEGER NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+        UNIQUE (consumer_id, target_id, binding_epoch, permission, request_id)
+      );
+      CREATE TABLE IF NOT EXISTS inbound_receipts (
+        binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        request_id TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY (binding_epoch, peer_id, message_id)
+      );
+      CREATE TABLE IF NOT EXISTS outbound_deliveries (
+        delivery_id TEXT PRIMARY KEY, binding_epoch TEXT NOT NULL, consumer_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, content_hash TEXT NOT NULL,
+        part_count INTEGER NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+        UNIQUE (binding_epoch, consumer_id, idempotency_key)
+      );
+      CREATE TABLE IF NOT EXISTS delivery_parts (
+        delivery_id TEXT NOT NULL REFERENCES outbound_deliveries(delivery_id) ON DELETE CASCADE,
+        part_index INTEGER NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY (delivery_id, part_index)
+      );
+      CREATE TABLE IF NOT EXISTS interactions (
+        interaction_id TEXT PRIMARY KEY, binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL,
+        target_id TEXT NOT NULL, destination_ref TEXT NOT NULL, state_ref TEXT, title TEXT,
+        status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS reply_waits (
+        wait_id TEXT PRIMARY KEY, interaction_id TEXT NOT NULL REFERENCES interactions(interaction_id),
+        binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL, target_id TEXT NOT NULL,
+        prompt TEXT NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
+        created_at INTEGER NOT NULL, answered_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS reply_waits_open ON reply_waits(binding_epoch, peer_id, status, expires_at);
+      CREATE TABLE IF NOT EXISTS inbound_inbox (
+        inbox_id TEXT PRIMARY KEY, binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL,
+        target_id TEXT NOT NULL, interaction_id TEXT NOT NULL, message_id TEXT NOT NULL, request_id TEXT NOT NULL,
+        access_version TEXT, receive_permission TEXT,
+        payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        available_at INTEGER NOT NULL, lease_owner TEXT, lease_until INTEGER, created_at INTEGER NOT NULL,
+        UNIQUE(binding_epoch, peer_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS inbound_inbox_conversation ON inbound_inbox(binding_epoch, peer_id, interaction_id, created_at, inbox_id);
+      CREATE INDEX IF NOT EXISTS inbound_inbox_ready ON inbound_inbox(status, available_at, lease_until);
+    `)
+    if (version.user_version < 2) this.db.exec('PRAGMA user_version = 2')
+  }
+
+  private transaction<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = work()
+      this.db.exec('COMMIT')
+      return value
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  putConsumer(spec: ConsumerSpec): void {
+    this.db.prepare(`INSERT INTO consumers VALUES (?, ?, ?) ON CONFLICT(consumer_id) DO UPDATE SET spec_json=excluded.spec_json,updated_at=excluded.updated_at`)
+      .run(spec.consumerId, json(spec), now())
+  }
+
+  getConsumer(consumerId: string): ConsumerSpec | undefined {
+    const row = this.db.prepare('SELECT spec_json FROM consumers WHERE consumer_id=?').get(consumerId) as { spec_json: string } | undefined
+    return row ? JSON.parse(row.spec_json) as ConsumerSpec : undefined
+  }
+
+  putTarget(target: RouteTarget, consumerId?: string): void {
+    this.db.prepare(`INSERT INTO targets VALUES (?, ?, ?, ?) ON CONFLICT(target_id) DO UPDATE SET consumer_id=excluded.consumer_id,target_json=excluded.target_json,updated_at=excluded.updated_at`)
+      .run(target.targetId, consumerId ?? null, json(target), now())
+  }
+  getTarget(targetId: string): RouteTarget | undefined {
+    const row = this.db.prepare('SELECT target_json FROM targets WHERE target_id=?').get(targetId) as { target_json: string } | undefined
+    return row ? JSON.parse(row.target_json) as RouteTarget : undefined
+  }
+  listTargets(): RouteTarget[] {
+    return (this.db.prepare('SELECT target_json FROM targets ORDER BY target_id').all() as { target_json: string }[]).map(row => JSON.parse(row.target_json) as RouteTarget)
+  }
+  removeTarget(targetId: string): void { this.db.prepare('DELETE FROM targets WHERE target_id=?').run(targetId) }
+  saveInboxCapability(targetId: string, accessVersion?: string): void {
+    if (accessVersion === undefined) {
+      this.db.prepare('DELETE FROM inbox_capabilities WHERE target_id=?').run(targetId)
+      return
+    }
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO inbox_capabilities VALUES (?, ?) ON CONFLICT(target_id)
+        DO UPDATE SET access_version=excluded.access_version`).run(targetId, accessVersion)
+      this.db.prepare(`UPDATE inbound_inbox SET status='revoked',payload_json='null',lease_owner=NULL,lease_until=NULL
+        WHERE target_id=? AND access_version!=? AND status IN ('pending','leased')`).run(targetId, accessVersion)
+    })
+  }
+  getInboxCapability(targetId: string): { target: RouteTarget; accessVersion: string } | undefined {
+    const row = this.db.prepare(`SELECT c.access_version,t.target_json FROM inbox_capabilities c JOIN targets t USING (target_id)
+      WHERE t.target_id=?`).get(targetId) as { access_version: string; target_json: string } | undefined
+    return row ? { accessVersion: row.access_version, target: JSON.parse(row.target_json) as RouteTarget } : undefined
+  }
+
+  createAccessRequest(input: AccessRequestInput): AccessRequestRecord {
+    const createdAt = input.createdAt ?? now()
+    const normalized = [...new Set(input.spec.permissions)].sort()
+    const prior = (this.db.prepare(`SELECT request_id FROM access_requests WHERE consumer_id=? AND binding_epoch=? AND target_id IS ? AND spec_json=? ORDER BY created_at LIMIT 1`)
+      .get(input.consumerId, input.spec.bindingEpoch, input.targetId ?? input.spec.targetId ?? null, json({ ...input.spec, permissions: normalized })) as { request_id: string } | undefined)
+    if (prior) return this.getAccessRequest(prior.request_id)!
+    const spec = { ...input.spec, permissions: normalized }
+    this.db.prepare(`INSERT OR IGNORE INTO access_requests VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)`)
+      .run(input.requestId, input.consumerId, input.targetId ?? input.spec.targetId ?? null, input.spec.bindingEpoch, json(spec), createdAt)
+    return this.getAccessRequest(input.requestId)!
+  }
+  private getAccessRequest(requestId: string): AccessRequestRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM access_requests WHERE request_id=?').get(requestId) as any
+    return row && ({ requestId: row.request_id, consumerId: row.consumer_id, ...(row.target_id == null ? {} : { targetId: row.target_id }), spec: JSON.parse(row.spec_json), status: row.status, createdAt: row.created_at, ...(row.decided_at == null ? {} : { decidedAt: row.decided_at }) })
+  }
+  decideAccessRequest(input: { requestId: string; status: Exclude<AccessRequestStatus, 'pending'>; decidedAt?: number }): AccessRequestRecord | undefined {
+    this.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM access_requests WHERE request_id=?').get(input.requestId) as any
+      if (!row) return
+      if (input.status === 'approved' && !['pending', 'denied', 'revoked'].includes(row.status)) return
+      if (input.status === 'denied' && row.status !== 'pending') return
+      if (input.status === 'revoked') {
+        if (row.status !== 'approved') return
+        this.db.prepare('DELETE FROM grants WHERE request_id=?').run(input.requestId)
+      }
+      const decidedAt = input.decidedAt ?? now()
+      if (input.status === 'approved') {
+        const spec = JSON.parse(row.spec_json) as AccessSpec
+        const grant = this.db.prepare('INSERT OR IGNORE INTO grants(consumer_id,target_id,binding_epoch,permission,granted_at,request_id) VALUES (?, ?, ?, ?, ?, ?)')
+        for (const permission of spec.permissions) grant.run(row.consumer_id, row.target_id ?? '', row.binding_epoch, permission, decidedAt, input.requestId)
+      }
+      this.db.prepare(`UPDATE access_requests SET status=?,decided_at=? WHERE request_id=?`)
+        .run(input.status, decidedAt, input.requestId)
+    })
+    return this.getAccessRequest(input.requestId)
+  }
+  revokeRequest(requestId: string, revokedAt = now()): boolean {
+    return this.decideAccessRequest({ requestId, status: 'revoked', decidedAt: revokedAt })?.status === 'revoked'
+  }
+  listAccessRequests(query: AccessRequestQuery = {}): AccessRequestRecord[] {
+    const where: string[] = [], params: SQLInputValue[] = []
+    if (query.consumerId) { where.push('consumer_id=?'); params.push(query.consumerId) }
+    if (query.bindingEpoch !== undefined) { where.push('binding_epoch=?'); params.push(query.bindingEpoch) }
+    if (query.status) { where.push('status=?'); params.push(query.status) }
+    const sql = `SELECT request_id FROM access_requests${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC`
+    return (this.db.prepare(sql).all(...params) as { request_id: string }[]).map(row => this.getAccessRequest(row.request_id)!)
+  }
+
+  grant(input: GrantInput): void {
+    this.db.prepare(`INSERT OR IGNORE INTO grants(consumer_id,target_id,binding_epoch,permission,granted_at,request_id) VALUES (?, ?, ?, ?, ?, '')`)
+      .run(input.consumerId, input.targetId ?? '', input.bindingEpoch, input.permission, input.grantedAt ?? now())
+  }
+  revokeGrant(input: Omit<GrantInput, 'grantedAt'>): void {
+    this.db.prepare('DELETE FROM grants WHERE consumer_id=? AND target_id=? AND binding_epoch=? AND permission=?')
+      .run(input.consumerId, input.targetId ?? '', input.bindingEpoch, input.permission)
+  }
+  hasGrant(input: Omit<GrantInput, 'grantedAt'>): boolean {
+    return !!this.db.prepare('SELECT 1 FROM grants WHERE consumer_id=? AND target_id=? AND binding_epoch=? AND permission=?')
+      .get(input.consumerId, input.targetId ?? '', input.bindingEpoch, input.permission)
+  }
+  getAccess(query: { consumerId: string; bindingEpoch: string; targetId?: string }): GrantInput[] {
+    const rows = this.db.prepare(`SELECT consumer_id,target_id,binding_epoch,permission,granted_at FROM grants WHERE consumer_id=? AND binding_epoch=? AND (target_id='' OR target_id=?) ORDER BY target_id,permission`)
+      .all(query.consumerId, query.bindingEpoch, query.targetId ?? '') as any[]
+    return rows.map(row => ({ consumerId: row.consumer_id, ...(row.target_id === '' ? {} : { targetId: row.target_id }), bindingEpoch: row.binding_epoch, permission: row.permission, grantedAt: row.granted_at }))
+  }
+
+  claimInbound(input: InboundClaim): boolean {
+    return this.transaction(() => {
+      const timestamp = now()
+      if (input.waitId && !this.db.prepare(`SELECT 1 FROM reply_waits WHERE wait_id=? AND binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>?`)
+        .get(input.waitId, input.bindingEpoch, input.peerId, timestamp)) return false
+      const result = this.db.prepare('INSERT OR IGNORE INTO inbound_receipts VALUES (?, ?, ?, ?, ?)')
+        .run(input.bindingEpoch, input.peerId, input.messageId, input.requestId, timestamp)
+      if (Number(result.changes) !== 1) return false
+      if (input.waitId) {
+        const claimed = this.db.prepare(`UPDATE reply_waits SET status='answered',answered_at=? WHERE wait_id=? AND binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>?`)
+          .run(timestamp, input.waitId, input.bindingEpoch, input.peerId, timestamp)
+        if (Number(claimed.changes) !== 1) {
+          this.db.prepare('DELETE FROM inbound_receipts WHERE binding_epoch=? AND peer_id=? AND message_id=?')
+            .run(input.bindingEpoch, input.peerId, input.messageId)
+          return false
+        }
+      }
+      return true
+    })
+  }
+  hasInbound(input: { bindingEpoch: string; peerId: string; messageId: string }): boolean {
+    return !!this.db.prepare('SELECT 1 FROM inbound_receipts WHERE binding_epoch=? AND peer_id=? AND message_id=?')
+      .get(input.bindingEpoch, input.peerId, input.messageId)
+  }
+
+  /** Store receipt, consume an optional reply wait, and enqueue work in one transaction. */
+  enqueueInbound(input: InboundClaim & { targetId: string; interactionId: string; destinationRef?: string; title?: string;
+    accessVersion?: string; receivePermission?: ReceivePermission; payload: unknown; receivedAt?: number }): { accepted: boolean; duplicate: boolean } {
+    return this.transaction(() => {
+      const timestamp = input.receivedAt ?? now()
+      if (this.db.prepare('SELECT 1 FROM inbound_receipts WHERE binding_epoch=? AND peer_id=? AND message_id=?')
+        .get(input.bindingEpoch, input.peerId, input.messageId)) return { accepted: false, duplicate: true }
+      this.expireInbox(timestamp)
+      const pending = this.db.prepare(`SELECT COUNT(*) AS n FROM inbound_inbox WHERE binding_epoch=?
+        AND peer_id=? AND status IN ('pending','leased')`).get(input.bindingEpoch, input.peerId) as { n: number }
+      if (pending.n >= MAX_ACTIVE_INBOX_ITEMS) return { accepted: false, duplicate: false }
+      if (input.waitId && !this.db.prepare(`SELECT 1 FROM reply_waits WHERE wait_id=? AND binding_epoch=? AND peer_id=?
+        AND interaction_id=? AND target_id=? AND status='waiting' AND expires_at>?`)
+        .get(input.waitId, input.bindingEpoch, input.peerId, input.interactionId, input.targetId, timestamp)) {
+        return { accepted: false, duplicate: false }
+      }
+      const interaction = this.db.prepare('SELECT binding_epoch,peer_id,target_id FROM interactions WHERE interaction_id=?').get(input.interactionId) as any
+      if (interaction && (interaction.binding_epoch !== input.bindingEpoch || interaction.peer_id !== input.peerId || interaction.target_id !== input.targetId))
+        return { accepted: false, duplicate: false }
+      if (!interaction) this.db.prepare(`INSERT INTO interactions VALUES (?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?)`)
+        .run(input.interactionId, input.bindingEpoch, input.peerId, input.targetId, input.destinationRef ?? input.peerId, input.title ?? null, timestamp, timestamp)
+      const inserted = this.db.prepare('INSERT OR IGNORE INTO inbound_receipts VALUES (?, ?, ?, ?, ?)')
+        .run(input.bindingEpoch, input.peerId, input.messageId, input.requestId, timestamp)
+      if (Number(inserted.changes) !== 1) return { accepted: false, duplicate: true }
+      if (input.waitId) {
+        const claimed = this.db.prepare(`UPDATE reply_waits SET status='answered',answered_at=? WHERE wait_id=? AND binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>?`)
+          .run(timestamp, input.waitId, input.bindingEpoch, input.peerId, timestamp)
+        if (Number(claimed.changes) !== 1) throw new Error('Reply wait changed while accepting inbound message')
+      }
+      this.db.prepare(`INSERT INTO inbound_inbox(inbox_id,binding_epoch,peer_id,target_id,interaction_id,message_id,request_id,access_version,receive_permission,payload_json,available_at,created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.requestId, input.bindingEpoch, input.peerId, input.targetId, input.interactionId, input.messageId, input.requestId,
+          input.accessVersion ?? null, input.receivePermission ?? null, json(input.payload), timestamp, timestamp)
+      return { accepted: true, duplicate: false }
+    })
+  }
+
+  /** Claim only the oldest unfinished item for this authenticated conversation. */
+  claimInbox(input: { bindingEpoch: string; peerId: string; targetId: string; interactionId?: string; workerId: string; leaseMs: number;
+    accessVersion?: string; permissions?: readonly ReceivePermission[]; at?: number }): InboxRecord | undefined {
+    if (!Number.isInteger(input.leaseMs) || input.leaseMs < 1) throw new Error('leaseMs must be a positive integer')
+    const at = input.at ?? now()
+    if (input.permissions && input.permissions.length === 0) return undefined
+    return this.transaction(() => {
+      this.expireInbox(at)
+      const filters: string[] = []
+      const params: SQLInputValue[] = [input.bindingEpoch, input.peerId, input.targetId]
+      if (input.interactionId !== undefined) {
+        filters.push('i.interaction_id=?')
+        params.push(input.interactionId)
+      }
+      if (input.accessVersion !== undefined) { filters.push('i.access_version=?'); params.push(input.accessVersion) }
+      if (input.permissions !== undefined) {
+        filters.push(`i.receive_permission IN (${input.permissions.map(() => '?').join(',')})`)
+        params.push(...input.permissions)
+        if (!input.permissions.includes('inbound.auto')) filters.push("COALESCE(json_extract(i.payload_json, '$.requireAuto'), 0)=0")
+      }
+      params.push(at, at)
+      const row = this.db.prepare(`SELECT i.* FROM inbound_inbox i
+        WHERE i.binding_epoch=? AND i.peer_id=? AND i.target_id=? AND i.status IN ('pending','leased')
+          ${filters.map(filter => `AND ${filter}`).join(' ')}
+          AND i.available_at<=? AND (i.status='pending' OR i.lease_until<=?)
+          AND NOT EXISTS (SELECT 1 FROM inbound_inbox p WHERE p.binding_epoch=i.binding_epoch AND p.peer_id=i.peer_id
+            AND p.interaction_id=i.interaction_id AND p.status IN ('pending','leased')
+            AND (p.created_at<i.created_at OR (p.created_at=i.created_at AND p.rowid<i.rowid)))
+        ORDER BY i.created_at,i.rowid LIMIT 1`).get(...params) as any
+      if (!row) return undefined
+      const result = this.db.prepare(`UPDATE inbound_inbox SET status='leased',lease_owner=?,lease_until=?,attempts=attempts+1
+        WHERE inbox_id=? AND status!='acked' AND available_at<=? AND (status='pending' OR lease_until<=?)`)
+        .run(input.workerId, at + input.leaseMs, row.inbox_id, at, at)
+      if (Number(result.changes) !== 1) return undefined
+      return this.inboxRecord(this.db.prepare('SELECT * FROM inbound_inbox WHERE inbox_id=?').get(row.inbox_id) as any)
+    })
+  }
+
+  ackInbox(input: { inboxId: string; workerId: string; at?: number }): boolean {
+    const at = input.at ?? now()
+    return Number(this.db.prepare(`UPDATE inbound_inbox SET status='acked',payload_json='null',lease_owner=NULL,lease_until=NULL WHERE inbox_id=? AND status='leased' AND lease_owner=? AND lease_until>?`)
+      .run(input.inboxId, input.workerId, at).changes) === 1
+  }
+  releaseInbox(input: { inboxId: string; workerId: string; retryAt?: number; backoffMs?: number; at?: number }): boolean {
+    const at = input.at ?? now()
+    const row = this.db.prepare('SELECT attempts,lease_until FROM inbound_inbox WHERE inbox_id=? AND status=\'leased\' AND lease_owner=?').get(input.inboxId, input.workerId) as { attempts: number; lease_until: number } | undefined
+    if (!row) return false
+    if (row.lease_until <= at) return false
+    const retryAt = input.retryAt ?? at + Math.max(0, input.backoffMs ?? Math.min(60_000, 500 * (2 ** Math.min(row.attempts - 1, 7))))
+    return Number(this.db.prepare(`UPDATE inbound_inbox SET status='pending',available_at=?,lease_owner=NULL,lease_until=NULL WHERE inbox_id=? AND status='leased' AND lease_owner=? AND lease_until>?`)
+      .run(retryAt, input.inboxId, input.workerId, at).changes) === 1
+  }
+  getInboxClaim(input: { inboxId: string; workerId: string; at?: number }): InboxRecord | undefined {
+    const at = input.at ?? now()
+    const row = this.db.prepare(`SELECT * FROM inbound_inbox WHERE inbox_id=? AND status='leased' AND lease_owner=? AND lease_until>?`)
+      .get(input.inboxId, input.workerId, at) as any
+    return row && this.inboxRecord(row)
+  }
+  renewInboxLease(input: { inboxId: string; workerId: string; leaseMs: number }): boolean {
+    const at = now()
+    return Number(this.db.prepare(`UPDATE inbound_inbox SET lease_until=?
+      WHERE inbox_id=? AND status='leased' AND lease_owner=? AND lease_until>?`)
+      .run(at + input.leaseMs, input.inboxId, input.workerId, at).changes) === 1
+  }
+  revokeInboxPermission(bindingEpoch: string, targetId: string, permission: ReceivePermission): void {
+    this.db.prepare(`UPDATE inbound_inbox SET status='revoked',payload_json='null',lease_owner=NULL,lease_until=NULL
+      WHERE binding_epoch=? AND target_id=? AND status IN ('pending','leased')
+        AND (receive_permission=? OR (?='inbound.auto' AND json_extract(payload_json, '$.requireAuto')=1))`)
+      .run(bindingEpoch, targetId, permission, permission)
+  }
+  /** Eligible conversation heads, including leases that expired and need a wake-up. */
+  listPendingInboxConversations(at = now()): Array<{ bindingEpoch: string; peerId: string; targetId: string; interactionId: string; accessVersion?: string; receivePermission?: ReceivePermission }> {
+    this.expireInbox(at)
+    return (this.db.prepare(`SELECT i.binding_epoch,i.peer_id,i.target_id,i.interaction_id,i.access_version,i.receive_permission FROM inbound_inbox i
+      WHERE i.status IN ('pending','leased') AND i.available_at<=? AND (i.status='pending' OR i.lease_until<=?)
+        AND NOT EXISTS (SELECT 1 FROM inbound_inbox p WHERE p.binding_epoch=i.binding_epoch AND p.peer_id=i.peer_id
+          AND p.interaction_id=i.interaction_id AND p.status IN ('pending','leased')
+          AND (p.created_at<i.created_at OR (p.created_at=i.created_at AND p.rowid<i.rowid)))
+      ORDER BY i.created_at,i.rowid`).all(at, at) as any[])
+      .map(row => ({ bindingEpoch: row.binding_epoch, peerId: row.peer_id, targetId: row.target_id, interactionId: row.interaction_id,
+        ...(row.access_version == null ? {} : { accessVersion: row.access_version }), ...(row.receive_permission == null ? {} : { receivePermission: row.receive_permission }) }))
+  }
+  private expireInbox(at: number): void {
+    this.db.prepare(`UPDATE inbound_inbox SET status='expired',payload_json='null',lease_owner=NULL,lease_until=NULL
+      WHERE status IN ('pending','leased') AND (lease_until IS NULL OR lease_until<=?) AND (created_at<=? OR attempts>=?)`)
+      .run(at, at - MAX_INBOX_AGE_MS, MAX_INBOX_ATTEMPTS)
+  }
+  private inboxRecord(row: any): InboxRecord {
+    return { inboxId: row.inbox_id, bindingEpoch: row.binding_epoch, peerId: row.peer_id, targetId: row.target_id, interactionId: row.interaction_id,
+      ...(row.access_version == null ? {} : { accessVersion: row.access_version }), ...(row.receive_permission == null ? {} : { receivePermission: row.receive_permission }),
+      messageId: row.message_id, requestId: row.request_id, payload: JSON.parse(row.payload_json), attempts: row.attempts,
+      availableAt: row.available_at, ...(row.lease_owner == null ? {} : { leaseOwner: row.lease_owner }), ...(row.lease_until == null ? {} : { leaseUntil: row.lease_until }) }
+  }
+
+  createOutbound(input: OutboundInput): CreateOutboundResult {
+    if (!Number.isInteger(input.partCount) || input.partCount < 1) throw new Error('partCount must be a positive integer')
+    const prior = this.db.prepare('SELECT * FROM outbound_deliveries WHERE binding_epoch=? AND consumer_id=? AND idempotency_key=?')
+      .get(input.bindingEpoch, input.consumerId, input.idempotencyKey) as any
+    if (prior) return { kind: prior.content_hash === input.contentHash ? 'existing' : 'conflict', receipt: this.receipt(prior) }
+    this.db.prepare(`INSERT INTO outbound_deliveries VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)`)
+      .run(input.deliveryId, input.bindingEpoch, input.consumerId, input.peerId, input.idempotencyKey, input.contentHash, input.partCount, input.createdAt ?? now())
+    const part = this.db.prepare('INSERT INTO delivery_parts VALUES (?, ?, ?)')
+    for (let index = 0; index < input.partCount; index++) part.run(input.deliveryId, index, 'queued')
+    const row = this.db.prepare('SELECT * FROM outbound_deliveries WHERE delivery_id=?').get(input.deliveryId) as any
+    return { kind: 'created', receipt: this.receipt(row) }
+  }
+  retryUnsentOutbound(deliveryId: string): boolean {
+    return this.transaction(() => {
+      const update = this.db.prepare(`UPDATE outbound_deliveries SET status='queued' WHERE delivery_id=? AND status='blocked'
+        AND NOT EXISTS (SELECT 1 FROM delivery_parts WHERE delivery_id=? AND status NOT IN ('blocked','queued'))`)
+        .run(deliveryId, deliveryId)
+      if (Number(update.changes) !== 1) return false
+      this.db.prepare("UPDATE delivery_parts SET status='queued' WHERE delivery_id=?").run(deliveryId)
+      return true
+    })
+  }
+  private receipt(row: any): DeliveryReceipt {
+    const accepted = this.db.prepare(`SELECT COUNT(*) AS n FROM delivery_parts WHERE delivery_id=? AND status='accepted'`).get(row.delivery_id) as { n: number }
+    return { deliveryId: row.delivery_id, status: row.status, partCount: row.part_count, acceptedParts: Number(accepted.n) }
+  }
+  updateOutboundPart(deliveryId: string, partIndex: number, status: Extract<DeliveryStatus, 'in_flight' | 'accepted' | 'blocked' | 'unknown'>): DeliveryReceipt | undefined {
+    const row = this.transaction(() => {
+      const delivery = this.db.prepare('SELECT part_count FROM outbound_deliveries WHERE delivery_id=?').get(deliveryId) as { part_count: number } | undefined
+      if (!delivery || !Number.isInteger(partIndex) || partIndex < 0 || partIndex >= delivery.part_count) return undefined
+      const result = this.db.prepare('UPDATE delivery_parts SET status=? WHERE delivery_id=? AND part_index=?').run(status, deliveryId, partIndex)
+      if (Number(result.changes) !== 1) return undefined
+      const counts = this.db.prepare(`SELECT COUNT(*) AS total, SUM(status='accepted') AS accepted, SUM(status='blocked') AS blocked, SUM(status='unknown') AS unknown, SUM(status='in_flight') AS inflight FROM delivery_parts WHERE delivery_id=?`).get(deliveryId) as any
+      const next: DeliveryStatus = Number(counts.accepted) === delivery.part_count ? 'accepted'
+        : Number(counts.unknown) > 0 ? 'unknown'
+          : Number(counts.blocked) === delivery.part_count ? 'blocked'
+            : Number(counts.accepted) > 0 && Number(counts.accepted) + Number(counts.blocked) === delivery.part_count ? 'partial'
+              : Number(counts.inflight) > 0 ? 'in_flight' : 'queued'
+      this.db.prepare('UPDATE outbound_deliveries SET status=? WHERE delivery_id=?').run(next, deliveryId)
+      return this.db.prepare('SELECT * FROM outbound_deliveries WHERE delivery_id=?').get(deliveryId) as any
+    })
+    return row && this.receipt(row)
+  }
+  setOutboundStatus(deliveryId: string, status: DeliveryStatus): DeliveryReceipt | undefined {
+    this.db.prepare('UPDATE outbound_deliveries SET status=? WHERE delivery_id=?').run(status, deliveryId)
+    const row = this.db.prepare('SELECT * FROM outbound_deliveries WHERE delivery_id=?').get(deliveryId) as any
+    return row && this.receipt(row)
+  }
+  getOutbound(deliveryId: string): DeliveryReceipt | undefined {
+    const row = this.db.prepare('SELECT * FROM outbound_deliveries WHERE delivery_id=?').get(deliveryId) as any
+    return row && this.receipt(row)
+  }
+  getOutboundRecord(deliveryId: string): OutboundRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM outbound_deliveries WHERE delivery_id=?').get(deliveryId) as any
+    return row && this.outboundRecord(row)
+  }
+  listOutbound(query: OutboundQuery = {}): OutboundRecord[] {
+    const where: string[] = [], params: SQLInputValue[] = []
+    if (query.bindingEpoch !== undefined) { where.push('binding_epoch=?'); params.push(query.bindingEpoch) }
+    if (query.consumerId) { where.push('consumer_id=?'); params.push(query.consumerId) }
+    return (this.db.prepare(`SELECT * FROM outbound_deliveries${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at`).all(...params) as any[]).map(row => this.outboundRecord(row))
+  }
+  /** Mark work interrupted by a process restart without replaying bytes we did not persist. */
+  recoverOutboundAfterRestart(): void {
+    this.transaction(() => {
+      this.db.prepare(`UPDATE delivery_parts SET status='blocked' WHERE status='queued'`).run()
+      this.db.prepare(`UPDATE delivery_parts SET status='unknown' WHERE status='in_flight'`).run()
+      for (const row of this.db.prepare('SELECT delivery_id,part_count FROM outbound_deliveries WHERE status IN (\'queued\', \'in_flight\')').all() as any[]) {
+        const counts = this.db.prepare(`SELECT SUM(status='accepted') AS accepted, SUM(status='blocked') AS blocked, SUM(status='unknown') AS unknown FROM delivery_parts WHERE delivery_id=?`)
+          .get(row.delivery_id) as any
+        const next: DeliveryStatus = Number(counts.unknown) > 0 ? 'unknown'
+          : Number(counts.accepted) === row.part_count ? 'accepted'
+            : Number(counts.blocked) === row.part_count ? 'blocked'
+              : Number(counts.accepted) > 0 ? 'partial' : 'blocked'
+        this.db.prepare('UPDATE outbound_deliveries SET status=? WHERE delivery_id=?').run(next, row.delivery_id)
+      }
+    })
+  }
+  private outboundRecord(row: any): OutboundRecord {
+    return { deliveryId: row.delivery_id, bindingEpoch: row.binding_epoch, consumerId: row.consumer_id, peerId: row.peer_id, idempotencyKey: row.idempotency_key, contentHash: row.content_hash, partCount: row.part_count, createdAt: row.created_at, receipt: this.receipt(row) }
+  }
+
+  createInteraction(input: { interactionId: string; bindingEpoch: string; peerId: string; targetId: string; destinationRef: string; stateRef?: string; title?: string; createdAt?: number }): void {
+    const timestamp = input.createdAt ?? now()
+    this.db.prepare(`INSERT INTO interactions VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`)
+      .run(input.interactionId, input.bindingEpoch, input.peerId, input.targetId, input.destinationRef, input.stateRef ?? null, input.title ?? null, timestamp, timestamp)
+  }
+  getInteraction(interactionId: string): Record<string, unknown> | undefined {
+    const row = this.db.prepare('SELECT * FROM interactions WHERE interaction_id=?').get(interactionId) as any
+    return row && { interactionId: row.interaction_id, bindingEpoch: row.binding_epoch, peerId: row.peer_id, targetId: row.target_id, destinationRef: row.destination_ref, stateRef: row.state_ref ?? undefined, title: row.title ?? undefined, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at }
+  }
+  updateInteractionContext(interactionId: string, title: string, stateRef?: string): void {
+    this.db.prepare('UPDATE interactions SET title=?,state_ref=COALESCE(?,state_ref),updated_at=? WHERE interaction_id=?')
+      .run(title, stateRef ?? null, now(), interactionId)
+  }
+  listActiveInteractions(bindingEpoch: string, peerId: string, limit = 100): Array<{ interactionId: string; targetId: string; title?: string; stateRef?: string }> {
+    const count = Math.max(1, Math.min(500, Math.trunc(limit)))
+    return (this.db.prepare(`SELECT interaction_id,target_id,title,state_ref FROM interactions
+      WHERE binding_epoch=? AND peer_id=? AND status='active' ORDER BY updated_at DESC,created_at DESC LIMIT ?`)
+      .all(bindingEpoch, peerId, count) as any[]).map(row => ({ interactionId: row.interaction_id, targetId: row.target_id,
+        ...(row.title == null ? {} : { title: row.title }), ...(row.state_ref == null ? {} : { stateRef: row.state_ref }) }))
+  }
+  createReplyWait(input: ReplyWaitInput): ReplyWaitReceipt {
+    this.db.prepare(`INSERT INTO reply_waits VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting', ?, NULL)`)
+      .run(input.waitId, input.interactionId, input.bindingEpoch, input.peerId, input.targetId, json(input.prompt), input.expiresAt, input.createdAt ?? now())
+    return { waitId: input.waitId, status: 'waiting' }
+  }
+  commitInboxPrompt(input: ReplyWaitInput, queue: () => DeliveryReceipt): DeliveryReceipt {
+    return this.transaction(() => {
+      this.createReplyWait(input)
+      this.updateInteractionContext(input.interactionId, input.prompt.taskLabel, input.prompt.stateRef)
+      return queue()
+    })
+  }
+  getReplyWait(waitId: string): ReplyWaitRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM reply_waits WHERE wait_id=?').get(waitId) as any
+    return row && this.waitRecord(row)
+  }
+  listOpenWaits(bindingEpoch: string, peerId: string): ReplyWaitRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM reply_waits WHERE binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>? ORDER BY created_at`)
+      .all(bindingEpoch, peerId, now()) as any[]
+    return rows.map(row => this.waitRecord(row))
+  }
+  claimReplyWait(waitId: string, bindingEpoch: string, peerId: string, answeredAt = now()): boolean {
+    return Number(this.db.prepare(`UPDATE reply_waits SET status='answered',answered_at=? WHERE wait_id=? AND binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>?`)
+      .run(answeredAt, waitId, bindingEpoch, peerId, answeredAt).changes) === 1
+  }
+  finishReplyWait(waitId: string, status: 'expired' | 'cancelled', at = now()): boolean {
+    return Number(this.db.prepare(`UPDATE reply_waits SET status=?,answered_at=? WHERE wait_id=? AND status='waiting'`)
+      .run(status, at, waitId).changes) === 1
+  }
+  private waitRecord(row: any): ReplyWaitRecord {
+    return { waitId: row.wait_id, interactionId: row.interaction_id, bindingEpoch: row.binding_epoch, peerId: row.peer_id, targetId: row.target_id, prompt: JSON.parse(row.prompt), expiresAt: row.expires_at, status: row.status, createdAt: row.created_at, ...(row.answered_at == null ? {} : { answeredAt: row.answered_at }) }
+  }
+}

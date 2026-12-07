@@ -30,6 +30,10 @@
       "types": "./lib/types/client.d.ts",
       "default": "./lib/client.js"
     },
+    "./channel": {
+      "types": "./lib/types/src/channel/api.d.ts",
+      "default": "./lib/src/channel/api.js"
+    },
     "./src/*": "./src/*",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"

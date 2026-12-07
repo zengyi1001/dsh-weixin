@@ -196,7 +196,8 @@ function mediaTypeFor(attachment: Attachment): { itemType: number; mediaType: nu
   return { itemType: 4, mediaType: 3 }
 }
 
-export async function sendAttachment(auth: Auth, target: AttachmentTarget, attachment: Attachment, signal: AbortSignal): Promise<void> {
+export async function sendAttachment(auth: Auth, target: AttachmentTarget, attachment: Attachment, signal: AbortSignal,
+  authorizeSend?: () => void): Promise<void> {
   const dest = target
   if (!dest.to) throw new Error('Weixin recipient is required')
   if (attachment.bytes.length === 0 || attachment.bytes.length > MAX_MEDIA_BYTES) throw new Error('Attachment must be between 1 byte and 16 MiB')
@@ -258,6 +259,8 @@ export async function sendAttachment(auth: Auth, target: AttachmentTarget, attac
   else if (selected.itemType === 5) mediaItem = { type: 5, video_item: { media: common, video_size: encrypted.length } }
   else if (selected.itemType === 3) mediaItem = { type: 3, voice_item: { media: common, encode_type: 6 } }
   else mediaItem = { type: 4, file_item: { media: common, file_name: safeName(attachment.name), len: String(attachment.bytes.length) } }
+  signal.throwIfAborted()
+  authorizeSend?.()
   await botRpc(auth, 'sendmessage', {
     msg: {
       from_user_id: '',

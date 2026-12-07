@@ -24,6 +24,45 @@ Git 安装使用仓库中提交的 `lib/`。修改源码后运行 `npm run build
 - `src/owner.ts` 把归属匹配的审批和提问通过一次性指令转发到绑定本人私聊，并校验回复结构。取消、超时和解绑会清理等待中的请求。
 - `src/plugin.ts` 和 `src/client.tsx` 提供已认证的 DSH 左侧「微信 ClawBot」页面，用于扫码、按手机提示输入数字、查看绑定信息和解绑。绑定时可能需要输入手机微信显示的数字。宿主保留推送及远程授权接口。远程授权核对本次扫码凭据和宿主配置的摘要，推送只能发到当前绑定本人最近的私聊上下文。
 
+## 微信通道收件箱（dev）
+
+收件箱示例见[每周业务报告示例插件](examples/weekly-report/README.zh_CN.md)。Host 插件通过 `registerCapability()` 注册业务能力，再向微信通道提交 `inbound.auto` 和 `interaction.reply` 申请。获批后，微信按会话入箱。插件用 `inbox.onAvailable()` 接收可领取提示，用 `claimNext()` 领取消息，用 `ack()` 确认。启动时也可以主动领取。
+
+原 `registerTarget()` 回调接口仍可用。下面是已有回调的接入方式。
+
+其他 DSH Host 插件可以注入 `weixinChannel`，以自己的安装身份登记能力，向已绑定账号申请权限。扫码本人在 DSH Web 打开「微信 ClawBot → 连接 → 通道授权」后处理申请。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from 'dsh-weixin/channel'
+
+export const inject = ['weixinChannel']
+
+export function apply(ctx: Context) {
+  const consumer = ctx.weixinChannel.registerConsumer({ title: '周报插件', version: '1' })
+  const target = consumer.registerTarget({
+    capabilityId: 'weekly-report',
+    title: '生成周报',
+    description: '整理当前项目的周报',
+    examples: ['帮我整理本周周报'],
+  }, async (request, interaction) => {
+    await interaction.reply({ text: `已收到周报请求：${request.text}` })
+  })
+
+  try {
+    consumer.requestAccess({
+      targetId: target.targetId,
+      permissions: ['inbound.explicit', 'inbound.auto', 'interaction.reply'],
+    })
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'owner_unbound') throw error
+    // Retry from the consumer's settings after Weixin is linked.
+  }
+}
+```
+
+微信未绑定时，申请返回 `owner_unbound`，调用方可以在绑定后重新发起。主动推送需独立申请 `send.text` 或 `send.file`。当前开发版支持确定性入口和会话续聊。可在微信插件宿主配置中启用 `channelModelRouting: true`，使用 DSH 默认模型做仅决策的语义路由，当前消息和授权候选会作为本次模型输入。宿主安装的 `weixinChannelRouter` 适配服务优先。公开 SuperAgent 的正式适配和任意已有 DSH 会话的远程接入仍需各自的宿主验证。 [微信通道设计](docs/weixin-channel-service-design.md)
+
 ## 兼容与恢复
 
 微信会话使用 DSH 数据目录下的 `weixin/workspace` 作为独立工作目录，因此官方 DSH Web 可以读取历史。旧版会话没有工作目录。插件下次处理该会话时，会通过 DSH 的会话分支接口将历史复制到新会话，再更新微信端使用的会话 ID。原始记录会保留，在 Web 中应打开迁移后的会话。

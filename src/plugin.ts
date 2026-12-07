@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ClientRequest, ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection'
 import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline/promises'
 import QRCode from 'qrcode'
 import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
@@ -10,11 +10,17 @@ import { sendAttachment } from './media.js'
 import { polishPrompt } from './prompt-polish.js'
 import { DEFAULT_ROLE_ID, parsePolishInput, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
+import { ChannelError, deliveryFileNameValid } from './channel/delivery.js'
+import { ChannelInbound } from './channel/inbound.js'
+import { ChannelRuntime, WeixinChannelService, type ChannelBinding } from './channel/service.js'
+import { createChannelModelRouter } from './channel/model-router.js'
+import { clawbotCapability } from './clawbot-capability.js'
+import type { ChannelAccessView } from './channel/access-view.js'
 
 const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
 const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish'] as const
+const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish', 'channel-access', 'channel-decide'] as const
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 type Action = typeof ACTIONS[number]
 
@@ -35,7 +41,7 @@ interface RolesPage extends SettingsPage {
   activeRoleId: string | null
 }
 
-type ActionResult = BindingStatus | RolesPage | WeixinRole | { activeRoleId: string } | { prompt: string }
+type ActionResult = BindingStatus | RolesPage | WeixinRole | ChannelAccessView | { activeRoleId: string } | { prompt: string }
 
 interface Binding {
   abort: AbortController
@@ -45,6 +51,7 @@ interface Binding {
 }
 
 export interface Config {
+  channelModelRouting?: boolean
   ownerInteractions?: boolean
   ownerScheduledPush?: boolean
   ownerWorkspace?: string
@@ -63,11 +70,15 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
   const lifetime = new AbortController()
   let binding: Binding | undefined
   let account: Auth | undefined
+  let bindingEpoch: string | undefined
   let polling: { abort: AbortController; task: Promise<void> } | undefined
   let disconnecting: Promise<void> | undefined
   let refreshingBinding: Promise<void> | undefined
   let granting: Promise<void> | undefined
   let pushing: Promise<void> | undefined
+  let channel: ChannelRuntime | undefined
+  let channelInbound: ChannelInbound | undefined
+  const modelRouter = config.channelModelRouting === true ? createChannelModelRouter(ctx) : undefined
   let initializationFailed = false
   const options: ChatOptions = {
     ownerInteractions: config.ownerInteractions === true,
@@ -79,13 +90,17 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     initializationFailed = true
     status = { state: 'error', error: '无法初始化微信插件，请检查 DSH 凭据存储和微信工作目录配置。' }
   })
+  const channelReady = initializeChannel().catch(() => {
+    if (!lifetime.signal.aborted) ctx.logger.warn('dsh-weixin: channel service unavailable in this profile')
+  })
 
   ctx.effect(() => async () => {
     lifetime.abort()
     detachRestriction()
     binding?.abort.abort()
     polling?.abort.abort()
-    await Promise.allSettled([init, binding?.task, polling?.task, disconnecting, granting, pushing])
+    await Promise.allSettled([init, binding?.task, polling?.task, disconnecting, granting, pushing, channelReady, channelInbound?.settle()])
+    await channel?.close()
   }, 'dsh-weixin: stop binding and message polling')
 
   ctx.inject(['connection'], scope => {
@@ -105,7 +120,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     const record = await ctx.credentials.readRecord(AUTH_KEY)
     lifetime.signal.throwIfAborted()
     if (record?.kind === 'grant') {
-      const payload = record.payload as Partial<Auth> | null
+      const payload = record.payload as (Partial<Auth> & { bindingEpoch?: unknown }) | null
       if (typeof payload?.token === 'string' && payload.token) {
         const auth = {
           token: payload.token, botId: payload.botId, baseUrl: payload.baseUrl,
@@ -113,12 +128,48 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         }
         const grant = await ctx.credentials.readRecord(OWNER_GRANT_KEY)
         const recorded = grant?.kind === 'grant' ? grant.payload as { id?: unknown } | null : undefined
-        connect(auth, optionsAvailable(auth) && recorded?.id === grantId(auth))
+        const epoch = typeof payload.bindingEpoch === 'string' && payload.bindingEpoch ? payload.bindingEpoch : randomUUID()
+        if (epoch !== payload.bindingEpoch) {
+          try {
+            await ctx.credentials.modifyRecord(AUTH_KEY, async () => ({ kind: 'grant', payload: { ...payload, bindingEpoch: epoch } }))
+          } catch {
+            connect(auth, undefined, optionsAvailable(auth) && recorded?.id === grantId(auth))
+            return
+          }
+        }
+        connect(auth, epoch, optionsAvailable(auth) && recorded?.id === grantId(auth))
         return
       }
     }
     status = { state: 'disconnected' }
     if (terminal) startBinding()
+  }
+
+  async function initializeChannel(): Promise<void> {
+    const profile = ctx.get('profileContext') as { dir?: unknown } | undefined
+    if (typeof profile?.dir !== 'string') return
+    const runtime = await ChannelRuntime.open(profile.dir, currentChannelBinding)
+    if (lifetime.signal.aborted) {
+      await runtime.close()
+      return
+    }
+    channel = runtime
+    runtime.store.putConsumer({ consumerId: clawbotCapability.consumerId, title: clawbotCapability.title,
+      version: '1', description: clawbotCapability.description })
+    runtime.store.putTarget({ targetId: clawbotCapability.targetId, title: clawbotCapability.title,
+      description: clawbotCapability.description, examples: [...clawbotCapability.examples],
+      accepts: ['text', 'file'], repliesWith: ['text', 'file'], ref: { kind: 'clawbot', roleId: DEFAULT_ROLE_ID },
+    }, clawbotCapability.consumerId)
+    channelInbound = new ChannelInbound(ctx, runtime, modelRouter, clawbotCapability)
+    new WeixinChannelService(ctx, runtime)
+  }
+
+  function currentChannelBinding(): ChannelBinding | undefined {
+    const auth = account
+    if (lifetime.signal.aborted || !auth?.ownerId || !bindingEpoch || !polling || disconnecting || granting
+      || status.state !== 'connected') return undefined
+    return { auth: { ...auth, ownerId: auth.ownerId }, epoch: bindingEpoch,
+      signal: AbortSignal.any([lifetime.signal, polling.abort.signal]), destination: () => ownerDestination(ctx, auth) }
   }
 
   function optionsAvailable(auth: Auth): boolean {
@@ -129,9 +180,10 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     return createHash('sha256').update(JSON.stringify([auth.botId, auth.ownerId, auth.token, options])).digest('hex')
   }
 
-  function connect(auth: Auth, granted = false): void {
+  function connect(auth: Auth, epoch?: string, granted = false): void {
     if (lifetime.signal.aborted) return
     account = auth
+    bindingEpoch = epoch
     status = {
       state: 'connected', botId: auth.botId, hasCredential: true, canPush: Boolean(auth.ownerId),
       ownerGrantAvailable: optionsAvailable(auth), ownerGranted: granted,
@@ -141,7 +193,16 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     polling = {
       abort,
       task: runChats(ctx, auth, signal, granted ? options : { ownerInteractions: false, ownerScheduledPush: false },
-        settings).catch((error: unknown) => {
+        settings, {
+          builtinInbox: channelReady.then(() => channel && epoch
+            ? { store: channel.store, delivery: channel.delivery, bindingEpoch: epoch } : undefined),
+          routeInbound: async (text, token, messageId) => {
+            await channelReady
+            const active = currentChannelBinding()
+            if (!active || active.epoch !== epoch || signal.aborted || !channelInbound) return false
+            return channelInbound.receive(active, text, token, messageId)
+          },
+        }).catch((error: unknown) => {
         if (signal.aborted) return
         status = {
           state: 'error', botId: auth.botId, hasCredential: true,
@@ -201,8 +262,9 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       signal.throwIfAborted()
       current.committing = true
       await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
-      await ctx.credentials.modifyRecord(AUTH_KEY, async () => ({ kind: 'grant', payload: auth }))
-      connect(auth)
+      const epoch = randomUUID()
+      await ctx.credentials.modifyRecord(AUTH_KEY, async () => ({ kind: 'grant', payload: { ...auth, bindingEpoch: epoch } }))
+      connect(auth, epoch)
       if (terminal && !lifetime.signal.aborted) console.info('微信已连接。')
     }).catch((error: unknown) => {
       if (signal.aborted) return
@@ -248,10 +310,11 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
         await ctx.credentials.deleteRecord(AUTH_KEY)
       } catch (error) {
-        if (account) connect(account)
+        if (account) connect(account, bindingEpoch)
         throw error
       }
       account = undefined
+      bindingEpoch = undefined
       polling = undefined
       status = { state: 'disconnected' }
     })()
@@ -273,12 +336,13 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
       const value = await perform(action, incoming.payload, request.signal)
       result = { ok: true, value }
     } catch (error) {
-      const message = error instanceof PushError || error instanceof SettingsError
+      const message = error instanceof PushError || error instanceof SettingsError || error instanceof ChannelError
         ? error.message
         : action === 'settings' || action === 'settings-save'
           ? '无法读取或保存微信 ClawBot 设置，请重试。'
           : '微信连接操作失败，请刷新状态后重试。'
-      const code = error instanceof SettingsError ? `dsh-weixin/settings-${error.code}` : 'dsh-weixin/operation-failed'
+      const code = error instanceof SettingsError ? `dsh-weixin/settings-${error.code}`
+        : error instanceof ChannelError ? `dsh-weixin/channel-${error.code}` : 'dsh-weixin/operation-failed'
       result = { ok: false, error: { code, message, details: {} } }
     }
     return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result }, { headers })
@@ -350,6 +414,19 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         const input = parsePolishInput(payload)
         return polishPrompt(ctx, input, AbortSignal.any([lifetime.signal, requestSignal]))
       }
+      case 'channel-access':
+        await channelReady
+        return channel?.accessView(Boolean(ctx.get('weixinChannelRouter') ?? modelRouter)) ?? { ready: false, smartRouting: false, requests: [] }
+      case 'channel-decide': {
+        await channelReady
+        const { id, decision } = (payload ?? {}) as { id?: unknown; decision?: unknown }
+        if (!channel || typeof id !== 'string' || !/^[0-9a-f-]{36}$/u.test(id)
+          || (decision !== 'approved' && decision !== 'denied' && decision !== 'revoked')) {
+          throw new ChannelError('invalid_access', '这项微信通道申请无效。')
+        }
+        channel.decideAccess(id, decision)
+        return channel.accessView(Boolean(ctx.get('weixinChannelRouter') ?? modelRouter))
+      }
     }
     return status
   }
@@ -369,7 +446,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         else await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
         saved = true
       } finally {
-        if (!disconnecting && account === auth) connect(auth, saved && enabled)
+        if (!disconnecting && account === auth) connect(auth, bindingEpoch, saved && enabled)
       }
     })()
     try { await granting }
@@ -381,7 +458,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     if (!auth?.ownerId || !polling || disconnecting || granting || status.state !== 'connected') throw new PushError('请先扫码连接微信。')
     if (pushing) throw new PushError('有一条消息正在发送，请稍后再试。')
     const signal = AbortSignal.any([requestSignal, polling.abort.signal, lifetime.signal])
-    const input = payload as { text?: unknown; file?: { name?: unknown; mime?: unknown; data?: unknown } } | null
+    const input = payload as { text?: unknown; key?: unknown; file?: { name?: unknown; mime?: unknown; data?: unknown } } | null
     const text = typeof input?.text === 'string' ? input.text.trim() : ''
     if (Array.from(text).length > 6000) throw new PushError('文字不得超过 6000 字符。')
     const source = input?.file
@@ -389,7 +466,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     let attachment: { name: string; mime: string; bytes: Buffer } | undefined
     if (source) {
       const { name, data } = source
-      if (typeof name !== 'string' || !name.trim() || name === '.' || name === '..' || name.length > 200 || /[/\\\x00-\x1f\x7f]/u.test(name)
+      if (typeof name !== 'string' || !deliveryFileNameValid(name)
         || typeof data !== 'string' || data.length > Math.ceil(MAX_FILE_BYTES / 3) * 4
         || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(data)) {
         throw new PushError('文件无效或超过 16 MiB。')
@@ -401,6 +478,12 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     pushing = (async () => {
       const target = await ownerDestination(ctx, auth)
       if (!target) throw new PushError('请先用扫码账号向微信 ClawBot 发一条消息，再发送推送。')
+      if (channel && currentChannelBinding()) {
+        const result = await channel.webPush({ text, file: attachment }, typeof input?.key === 'string' ? input.key : randomUUID(), signal)
+        if (result?.status === 'accepted') return
+        throw new PushError(result?.status === 'partial' || result?.status === 'unknown'
+          ? '部分内容可能已发送，请在微信中查看。' : '微信推送失败，请回到微信发一条新消息后重试。')
+      }
       let textSent = false
       try {
         if (text) {

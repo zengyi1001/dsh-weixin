@@ -14,4 +14,4 @@ export interface AttachmentTarget {
     contextToken?: string;
 }
 export declare function downloadItem(item: InboundMessageItem, signal: AbortSignal, budget?: number): Promise<DownloadedItem>;
-export declare function sendAttachment(auth: Auth, target: AttachmentTarget, attachment: Attachment, signal: AbortSignal): Promise<void>;
+export declare function sendAttachment(auth: Auth, target: AttachmentTarget, attachment: Attachment, signal: AbortSignal, authorizeSend?: () => void): Promise<void>;

@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { roleEn, roleZh, WeixinRolesPanel, type RoleLocaleKey } from './roles-panel.js'
+import { ChannelAccessPanel } from './channel-access-panel.js'
 
 const NS = 'weixin'
 const PANEL_ID = 'weixin' as MainPanelId
@@ -637,6 +638,7 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
                   )}
                 </div>
               </div>
+              {status.state === 'connected' && <ChannelAccessPanel connection={connection} />}
               {(requestError || statusError || status.error) && (
                 <p className="dsh-weixin-error" role="alert">{requestError ?? statusError ?? status.error}</p>
               )}
