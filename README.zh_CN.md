@@ -61,7 +61,7 @@ export function apply(ctx: Context) {
 }
 ```
 
-微信未绑定时，申请返回 `owner_unbound`，调用方可以在绑定后重新发起。主动推送需独立申请 `send.text` 或 `send.file`。当前开发版支持确定性入口和会话续聊。可在微信插件宿主配置中启用 `channelModelRouting: true`，使用 DSH 默认模型做仅决策的语义路由，当前消息和授权候选会作为本次模型输入。宿主安装的 `weixinChannelRouter` 适配服务优先。公开 SuperAgent 的正式适配和任意已有 DSH 会话的远程接入仍需各自的宿主验证。 [微信通道设计](docs/weixin-channel-service-design.md)
+微信未绑定时，申请返回 `owner_unbound`，调用方可以在绑定后重新发起。主动推送需独立申请 `send.text` 或 `send.file`。当前开发版支持确定性入口和会话续聊。默认使用 DSH 默认模型进行仅决策的语义路由，当前消息和授权候选会作为本次模型输入。在微信插件宿主配置中设置 `channelModelRouting: false` 可关闭内置路由。宿主安装的 `weixinChannelRouter` 适配服务优先。公开 SuperAgent 适配器是否可用，以及任意已有 DSH 会话的远程接入能力，仍需分别在对应宿主中验证。 [微信通道设计](docs/weixin-channel-service-design.md)
 
 ## 兼容与恢复
 

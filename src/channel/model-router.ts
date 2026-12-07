@@ -14,7 +14,7 @@ const ROUTING_PROMPT = [
   'or {"kind":"default"} for ordinary conversation or no suitable candidate. Only return IDs present in the input.',
 ].join(' ')
 
-/** A channel-owned, opt-in DSH model router. External adapters can provide their own decision service. */
+/** The channel's default DSH model router. Host adapters can provide their own decision service. */
 export function createChannelModelRouter(ctx: Context): WeixinChannelRouter {
   return {
     async decide(input, signal) {

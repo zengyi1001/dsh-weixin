@@ -6,7 +6,7 @@ import { ChannelRuntime, WeixinChannelService } from '../lib/src/channel/service
 import { ChannelInbound } from '../lib/src/channel/inbound.js'
 import { createChannelModelRouter } from '../lib/src/channel/model-router.js'
 
-async function fixture(t) {
+async function fixture(t, modelRouter) {
   const app = new Context()
   const installations = new Map()
   const entries = new WeakMap()
@@ -19,7 +19,7 @@ async function fixture(t) {
   let current = binding
   const runtime = new ChannelRuntime(await SqliteChannelStore.open(':memory:'), () => current)
   new WeixinChannelService(app, runtime)
-  const inbound = new ChannelInbound(app, runtime)
+  const inbound = new ChannelInbound(app, runtime, modelRouter)
   const sent = []
   let send = async () => Response.json({ ret: 0 })
   let upload = async () => new Response(null, { headers: { 'x-encrypted-param': 'mock-upload' } })
@@ -236,7 +236,7 @@ test('capability inbox carries a weekly report conversation across a clarificati
   unsubscribe()
 })
 
-test('the optional model router serializes authorized descriptions into the current model input', async () => {
+test('the model router serializes authorized descriptions into the current model input', async () => {
   const observed = []
   const router = createChannelModelRouter({
     agentDefaultModel: { currentSelection: () => ({ provider: 'dsh-test', model: 'router' }) },
@@ -259,6 +259,45 @@ test('the optional model router serializes authorized descriptions into the curr
   assert.deepEqual(await router.decide({ ...input, targets: swapped }, signal), { kind: 'invoke', targetId: 'two' })
   assert.deepEqual(observed[0], input)
   assert.deepEqual(observed[1].targets.map(item => item.targetId), ['one', 'two'])
+})
+
+test('the model router can route a follow-up into a busy inbox before a wait is registered', async t => {
+  const calls = []
+  const router = createChannelModelRouter({
+    agentDefaultModel: { currentSelection: () => ({ provider: 'fixture', model: 'router' }) },
+    llm: { async *stream(request) {
+      const input = JSON.parse(request.messages[0].content[0].text)
+      calls.push(input)
+      const result = input.text === '普通聊天问题'
+        ? { kind: 'default' }
+        : { kind: 'continue', interactionId: input.conversations[0].interactionId }
+      yield { type: 'text-delta', text: JSON.stringify(result) }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } },
+  })
+  const { runtime, receive, register } = await fixture(t, router)
+  const { handle } = await register('weekly-before-wait')
+  const spec = { capabilityId: 'weekly', title: '生成周报', description: '生成项目周报', examples: ['生成官网周报'] }
+  const { targetId, inbox } = handle.registerCapability(spec)
+  const access = handle.requestAccess({ targetId, permissions: ['inbound.auto', 'interaction.reply'] })
+  runtime.decideAccess(access.requestId, 'approved')
+
+  assert.equal(await receive('生成官网周报', 'first'), true)
+  assert.equal(calls.length, 0)
+  const first = await inbox.claimNext()
+  assert.ok(first)
+
+  assert.equal(await receive('刚才那份再加一段风险', 'second'), true)
+  assert.deepEqual(calls[0].waits, [])
+  assert.equal(calls[0].conversations[0].interactionId, first.conversationId)
+  assert.equal(await inbox.claimNext(), undefined)
+  assert.equal(await receive('普通聊天问题', 'plain'), false)
+
+  await inbox.ack(first.claimToken)
+  const second = await inbox.claimNext()
+  assert.equal(second.conversationId, first.conversationId)
+  assert.equal(second.text, '刚才那份再加一段风险')
+  await inbox.ack(second.claimToken)
 })
 
 test('an existing conversation can receive a reply while its inbox consumer is unloaded', async t => {

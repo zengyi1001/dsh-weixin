@@ -136,7 +136,7 @@ flowchart LR
 
 例如用户说「另外做一份销售周报」，输入可以同时包含「官网周报，等候确认周期」「生成周报，按项目和周期整理进展」及「查询周报，检索已生成文件」。Router 返回「用生成周报开新会话」及该能力的 ID。通道解析 ID、复核授权并入箱。需要补充业务参数时，由获得该消息的消费方在会话里追问。
 
-宿主提供的 `weixinChannelRouter` 优先。可选的 `channelModelRouting: true` 使用 DSH 默认模型做一次路由判断，工具列表为空。两者都交回结构化决定。公开 SuperAgent 原型把候选送给主会话，默认接受流程会创建 Ticket 并分配任务。微信适配入口只取回由候选 ID 表示的路由决定，业务执行在消息入箱后由消费方负责。Router 超时、输出格式错误或返回越界 ID 时，通道提示用户明确会话或能力，确定性入口仍可用。 [路由接口与校验](../src/channel/router.ts) · [可选 DSH 模型入口](../src/channel/model-router.ts) · [SuperAgent 原型架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/007-architecture.md)
+宿主提供的 `weixinChannelRouter` 优先。其余情况下默认使用 DSH 默认模型做一次路由判断，工具列表为空。配置 `channelModelRouting: false` 可关闭内置模型路由。两种 Router 都交回结构化决定。公开 SuperAgent 原型把候选送给主会话，默认接受流程会创建 Ticket 并分配任务。微信适配入口只取回由候选 ID 表示的路由决定，业务执行在消息入箱后由消费方负责。Router 超时、输出格式错误或返回越界 ID 时，通道提示用户明确会话或能力，确定性入口仍可用。 [路由接口与校验](../src/channel/router.ts) · [内置 DSH 模型入口](../src/channel/model-router.ts) · [SuperAgent 原型架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/007-architecture.md)
 
 ## 4. 收件箱和插件消费
 

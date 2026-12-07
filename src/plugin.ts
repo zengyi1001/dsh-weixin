@@ -78,7 +78,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
   let pushing: Promise<void> | undefined
   let channel: ChannelRuntime | undefined
   let channelInbound: ChannelInbound | undefined
-  const modelRouter = config.channelModelRouting === true ? createChannelModelRouter(ctx) : undefined
+  const modelRouter = config.channelModelRouting !== false ? createChannelModelRouter(ctx) : undefined
   let initializationFailed = false
   const options: ChatOptions = {
     ownerInteractions: config.ownerInteractions === true,
