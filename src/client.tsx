@@ -8,14 +8,13 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { roleEn, roleZh, WeixinRolesPanel, type RoleLocaleKey } from './roles-panel.js'
 import { ChannelAccessPanel } from './channel-access-panel.js'
 import { MessageHistoryPanel, type MessageHistoryLocaleKey } from './message-history-panel.js'
 
 const NS = 'weixin'
 const PANEL_ID = 'weixin' as MainPanelId
 const REFRESH_INTERVAL_MS = 2_000
-const PAGE_TABS = ['connection', 'roles', 'history'] as const
+const PAGE_TABS = ['connection', 'history'] as const
 type PageTab = typeof PAGE_TABS[number]
 const VALID_STATES = new Set([
   'disconnected', 'starting', 'waiting', 'scanned', 'need-verification', 'connected', 'error',
@@ -37,20 +36,18 @@ interface WeixinPageInjected {
 }
 
 type WeixinLocaleKey =
-  | 'title' | 'connectTitle' | 'connectionTab' | 'rolesNeedBinding' | 'goToConnection' | 'status'
+  | 'title' | 'connectTitle' | 'connectionTab' | 'status'
   | 'disconnected' | 'starting' | 'waiting' | 'scanned' | 'needVerification' | 'connected' | 'error'
   | 'cancel' | 'verify' | 'disconnect' | 'disconnectPrompt'
   | 'disconnectConfirm' | 'disconnectCancel' | 'verifyHint' | 'botId'
   | 'requestFailed' | 'qrAlt' | 'qrMissing' | 'scanHint' | 'working'
   | 'statusChecking' | 'refreshQr'
-  | RoleLocaleKey | MessageHistoryLocaleKey
+  | MessageHistoryLocaleKey
 
 const en: Record<WeixinLocaleKey, string> = {
   title: 'Weixin ClawBot',
   connectTitle: 'Scan to connect Weixin ClawBot',
   connectionTab: 'Connection',
-  rolesNeedBinding: 'Connect Weixin to manage roles.',
-  goToConnection: 'Go to Connection',
   status: 'Status',
   disconnected: 'Not connected',
   starting: 'Preparing QR code…',
@@ -83,15 +80,12 @@ const en: Record<WeixinLocaleKey, string> = {
   historyContent: 'Content', historyAttachments: 'Attachments', historyRouting: 'Routing', historyDecision: 'Decision',
   historyStrategy: 'Strategy', historyOutcome: 'Outcome', historyCapability: 'Capability', historyConversation: 'Session',
   historyRequest: 'Request ID', historyRelated: 'Related messages', historyInboundLabel: 'Received', historyOutboundLabel: 'Sent',
-  ...roleEn
 }
 
 const zh: Record<WeixinLocaleKey, string> = {
   title: '微信 ClawBot',
   connectTitle: '扫码绑定 微信 ClawBot',
   connectionTab: '连接',
-  rolesNeedBinding: '绑定微信后即可管理角色。',
-  goToConnection: '前往连接',
   status: '连接状态',
   disconnected: '未绑定',
   starting: '正在准备二维码…',
@@ -124,7 +118,6 @@ const zh: Record<WeixinLocaleKey, string> = {
   historyContent: '内容', historyAttachments: '附件', historyRouting: '路由信息', historyDecision: '决策',
   historyStrategy: '策略', historyOutcome: '结果', historyCapability: '能力', historyConversation: '会话',
   historyRequest: '请求 ID', historyRelated: '关联消息', historyInboundLabel: '收到', historyOutboundLabel: '发出',
-  ...roleZh
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -179,13 +172,12 @@ function WeixinSidebarIcon({ size }: PropsRuntime<'sidebar.panellist'>) {
 
 type WeixinPageProps = PropsRuntime<'main'> & PropsLocale<typeof NS> & InjectFace<WeixinPageInjected>
 
-/** Keep the binding flow and role settings in separate views. */
+/** Keep the binding flow and message history in separate views. */
 function WeixinPanel({ t, connection }: WeixinPageProps) {
   const titleId = useId()
   const titleRef = useRef<HTMLHeadingElement | null>(null)
   const pageTabs = useRef<Partial<Record<PageTab, HTMLButtonElement>>>({})
   const [activeTab, setActiveTab] = useState<PageTab>('connection')
-  const [rolesVisited, setRolesVisited] = useState(false)
   const [status, setStatus] = useState<WeixinStatus>({ state: 'disconnected' })
   const [statusLoaded, setStatusLoaded] = useState(false)
   const bound = statusLoaded && (status.state === 'connected' || status.hasCredential === true)
@@ -328,7 +320,6 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
 
   function selectTab(tab: PageTab, focus = false): void {
     setActiveTab(tab)
-    if (tab === 'roles') setRolesVisited(true)
     if (focus) pageTabs.current[tab]?.focus()
   }
 
@@ -496,12 +487,6 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
         }
         .dsh-weixin-panel .dsh-weixin-status-dot-error { background: var(--dsw-alias-state-error-primary, #c62828); }
         .dsh-weixin-panel .dsh-weixin-account-id { overflow-wrap: anywhere; }
-        .dsh-weixin-panel .dsh-weixin-roles-empty {
-          display: grid;
-          justify-items: start;
-          gap: 8px;
-        }
-        .dsh-weixin-panel .dsh-weixin-roles-empty p { margin: 0; }
         .dsh-weixin-panel .dsh-weixin-confirm {
           display: flex;
           flex-wrap: wrap;
@@ -595,7 +580,7 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
               onClick={() => selectTab(tab)}
               onKeyDown={event => onTabKeyDown(event, tab)}
             >
-              {t(tab === 'connection' ? 'connectionTab' : tab === 'roles' ? 'rolesTitle' : 'historyTab')}
+              {t(tab === 'connection' ? 'connectionTab' : 'historyTab')}
             </button>
           ))}
         </div>
@@ -734,22 +719,6 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
                 </div>
               )}
             </div>
-          )}
-        </div>
-
-        <div id={`${titleId}-panel-roles`} className="dsh-weixin-page-tabpanel" role="tabpanel"
-          aria-labelledby={`${titleId}-tab-roles`} tabIndex={0} hidden={activeTab !== 'roles'}>
-          {bound ? rolesVisited && (
-            <WeixinRolesPanel key={status.botId ?? 'weixin'} t={t} connection={connection} observedRoleId={status.activeRoleId} />
-          ) : statusLoaded ? (
-            <div className="dsh-weixin-roles-empty">
-              <p>{t('rolesNeedBinding')}</p>
-              <button type="button" className="dsh-weixin-button" onClick={() => selectTab('connection', true)}>
-                {t('goToConnection')}
-              </button>
-            </div>
-          ) : (
-            <p role={statusError ? 'alert' : 'status'}>{statusError ?? t('statusChecking')}</p>
           )}
         </div>
 
