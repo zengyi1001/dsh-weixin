@@ -10,11 +10,12 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { roleEn, roleZh, WeixinRolesPanel, type RoleLocaleKey } from './roles-panel.js'
 import { ChannelAccessPanel } from './channel-access-panel.js'
+import { MessageHistoryPanel, type MessageHistoryLocaleKey } from './message-history-panel.js'
 
 const NS = 'weixin'
 const PANEL_ID = 'weixin' as MainPanelId
 const REFRESH_INTERVAL_MS = 2_000
-const PAGE_TABS = ['connection', 'roles'] as const
+const PAGE_TABS = ['connection', 'roles', 'history'] as const
 type PageTab = typeof PAGE_TABS[number]
 const VALID_STATES = new Set([
   'disconnected', 'starting', 'waiting', 'scanned', 'need-verification', 'connected', 'error',
@@ -42,7 +43,7 @@ type WeixinLocaleKey =
   | 'disconnectConfirm' | 'disconnectCancel' | 'verifyHint' | 'botId'
   | 'requestFailed' | 'qrAlt' | 'qrMissing' | 'scanHint' | 'working'
   | 'statusChecking' | 'refreshQr'
-  | RoleLocaleKey
+  | RoleLocaleKey | MessageHistoryLocaleKey
 
 const en: Record<WeixinLocaleKey, string> = {
   title: 'Weixin ClawBot',
@@ -73,6 +74,15 @@ const en: Record<WeixinLocaleKey, string> = {
   qrMissing: 'The QR code is not available yet.',
   scanHint: 'Scan this code with Weixin on your phone.',
   working: 'Please wait…',
+  historyTab: 'Message history', historyTitle: 'Message history',
+  historyAll: 'All', historyInbound: 'Received', historyOutbound: 'Sent', historyRefresh: 'Refresh',
+  historyLoading: 'Loading messages…', historyEmpty: 'No messages recorded yet.', historyLoadMore: 'Load older messages',
+  historyLoadError: 'Could not load message history. Try again.', historyDetailLoading: 'Loading message…', historyDetailError: 'Could not load this message.', historyNotRecorded: 'Content was not recorded.',
+  historyChoose: 'Select a message to inspect its content and route.', historyBack: 'Back to messages',
+  historyDirection: 'Direction', historySource: 'Source', historyPeer: 'Peer', historyStatus: 'Delivery',
+  historyContent: 'Content', historyAttachments: 'Attachments', historyRouting: 'Routing', historyDecision: 'Decision',
+  historyStrategy: 'Strategy', historyOutcome: 'Outcome', historyCapability: 'Capability', historyConversation: 'Session',
+  historyRequest: 'Request ID', historyRelated: 'Related messages', historyInboundLabel: 'Received', historyOutboundLabel: 'Sent',
   ...roleEn
 }
 
@@ -105,6 +115,15 @@ const zh: Record<WeixinLocaleKey, string> = {
   qrMissing: '二维码暂不可用。',
   scanHint: '请使用手机微信扫一扫。',
   working: '正在处理…',
+  historyTab: '消息记录', historyTitle: '消息记录',
+  historyAll: '全部', historyInbound: '收到', historyOutbound: '发出', historyRefresh: '刷新',
+  historyLoading: '正在加载消息…', historyEmpty: '暂无消息记录。', historyLoadMore: '加载更早消息',
+  historyLoadError: '无法加载消息记录，请重试。', historyDetailLoading: '正在加载消息…', historyDetailError: '无法读取这条消息。', historyNotRecorded: '正文未记录。',
+  historyChoose: '选择一条消息，查看内容和路由信息。', historyBack: '返回消息列表',
+  historyDirection: '方向', historySource: '来源', historyPeer: '会话对象', historyStatus: '投递状态',
+  historyContent: '内容', historyAttachments: '附件', historyRouting: '路由信息', historyDecision: '决策',
+  historyStrategy: '策略', historyOutcome: '结果', historyCapability: '能力', historyConversation: '会话',
+  historyRequest: '请求 ID', historyRelated: '关联消息', historyInboundLabel: '收到', historyOutboundLabel: '发出',
   ...roleZh
 }
 
@@ -315,9 +334,9 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
 
   function onTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, tab: PageTab): void {
     let next: PageTab
-    if (event.key === 'Home') next = 'connection'
-    else if (event.key === 'End') next = 'roles'
-    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = tab === 'connection' ? 'roles' : 'connection'
+    if (event.key === 'Home') next = PAGE_TABS[0]
+    else if (event.key === 'End') next = PAGE_TABS[PAGE_TABS.length - 1]
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') next = PAGE_TABS[(PAGE_TABS.indexOf(tab) + (event.key === 'ArrowRight' ? 1 : -1) + PAGE_TABS.length) % PAGE_TABS.length]
     else return
     event.preventDefault()
     selectTab(next, true)
@@ -576,7 +595,7 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
               onClick={() => selectTab(tab)}
               onKeyDown={event => onTabKeyDown(event, tab)}
             >
-              {t(tab === 'connection' ? 'connectionTab' : 'rolesTitle')}
+              {t(tab === 'connection' ? 'connectionTab' : tab === 'roles' ? 'rolesTitle' : 'historyTab')}
             </button>
           ))}
         </div>
@@ -732,6 +751,11 @@ function WeixinPanel({ t, connection }: WeixinPageProps) {
           ) : (
             <p role={statusError ? 'alert' : 'status'}>{statusError ?? t('statusChecking')}</p>
           )}
+        </div>
+
+        <div id={`${titleId}-panel-history`} className="dsh-weixin-page-tabpanel" role="tabpanel"
+          aria-labelledby={`${titleId}-tab-history`} tabIndex={0} hidden={activeTab !== 'history'}>
+          {activeTab === 'history' && <MessageHistoryPanel connection={connection} t={t} />}
         </div>
       </section>
     </div>

@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { ToolRegistrationOptions, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import type {} from '@deepseek-ai/dsh-schedule'
@@ -10,11 +10,14 @@ import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { sendAttachment, type Attachment } from './media.js'
 import type { Auth } from './ilink.js'
+import { queryWeather, searchWeb } from './online-tools.js'
+import type { RoleToolId } from './settings.js'
 
 const SEND_LIMIT = 16 * 1024 * 1024
 const TEXT_LIMIT = 128 * 1024
 
 export type Destination = { to: string; contextToken: string }
+export const ROLE_TOOL_NAMES = ['weixin_weather', 'weixin_web_search'] as const
 
 export async function resolveWorkspace(value: string | undefined): Promise<string | undefined> {
   if (!value) return undefined
@@ -37,6 +40,7 @@ export function registerWeixinTools(
   schedulePush = false,
   scheduledTurn: () => boolean = () => false,
   queueAttachment?: (destination: Destination, attachment: Attachment, signal: AbortSignal, callId: string) => Promise<boolean>,
+  rolePolicy?: { enabled(tool: RoleToolId): boolean; modelProvider(): string | undefined },
 ): void {
   const names = new Set<string>()
   ctx.tools.restrict({ allow: [] })
@@ -53,6 +57,7 @@ export function registerWeixinTools(
     properties: Record<string, unknown>,
     required: string[],
     execute: (args: Record<string, unknown>, exec: ToolRunContext) => Promise<string>,
+    options?: ToolRegistrationOptions,
   ): void {
     names.add(name)
     ctx.tools.register({
@@ -63,7 +68,7 @@ export function registerWeixinTools(
         if (typeof args !== 'object' || args === null || Array.isArray(args)) throw new Error('Invalid tool arguments')
         return execute(args as Record<string, unknown>, exec)
       },
-    })
+    }, options)
   }
 
   register('weixin_send_document',
@@ -75,6 +80,37 @@ export function registerWeixinTools(
       await sendFile({ name, bytes: Buffer.from(text), mime: 'text/plain' }, exec)
       return `Sent ${name}.`
     })
+
+  if (rolePolicy && auth.ownerId) {
+    const permitted = (tool: RoleToolId) => rolePolicy.enabled(tool) && !scheduledTurn()
+      && !lifetime.aborted && destination()?.to === auth.ownerId
+    const requireRoleTool = (tool: RoleToolId) => {
+      if (!permitted(tool)) throw new Error('此角色的工具已关闭，或当前微信会话已结束。')
+    }
+    const locationSchema = { type: 'string', description: 'The city or locality named by the user, optionally with a country.' }
+    register('weixin_weather',
+      'Look up current weather and today’s forecast for a city. Ask for the city if the user did not specify it. The verified owner approves this one lookup in Weixin. Cite the returned source and timestamp.',
+      { location: locationSchema }, ['location'], async (args, exec) => {
+        requireRoleTool('weather')
+        const location = onlineInput(args.location, 80)
+        const signal = signalOf(exec)
+        await approve(exec, `允许本次向 Open-Meteo 查询「${location}」的天气吗？将发送此地名。`, signal)
+        requireRoleTool('weather')
+        return queryWeather(location, signal)
+      }, { when: activation => activation.agent === agent && permitted('weather') })
+    register('weixin_web_search',
+      'Search the public web for up-to-date information through DSH. Use a specific query based on the user’s request. The verified owner approves this exact query in Weixin. Cite returned links.',
+      { query: { type: 'string', description: 'A short public search query, without local files or credentials.' } },
+      ['query'], async (args, exec) => {
+        requireRoleTool('web-search')
+        const query = onlineInput(args.query, 300)
+        const signal = signalOf(exec)
+        const provider = rolePolicy.modelProvider()
+        await approve(exec, `允许本次网页搜索吗？将向 DSH 的搜索提供方发送「${query}」。`, signal)
+        requireRoleTool('web-search')
+        return searchWeb(ctx, query, provider, signal)
+      }, { when: activation => activation.agent === agent && permitted('web-search') })
+  }
 
   if (!ownerMode) return
 
@@ -172,6 +208,13 @@ export function registerWeixinTools(
     if (result !== 'allowed-once') throw new Error('The verified owner did not approve this action')
     signal.throwIfAborted()
   }
+}
+
+function onlineInput(value: unknown, limit: number): string {
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cf}]/u.test(value)) throw new Error('请输入有效的查询内容。')
+  const normalized = value.trim()
+  if (!normalized || normalized.length > limit) throw new Error(`查询内容需为 1 到 ${limit} 个字符。`)
+  return normalized
 }
 
 function stringArg(value: unknown, maxBytes: number): string {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { ConversationInbox, DispatchRequest, InboxClaim, ReplyPrompt } from './contract.js'
 import { ChannelError } from './delivery.js'
 import type { ChannelBinding, ChannelRuntime, RegisteredTarget } from './service.js'
-import type { InboxRecord, InboundClaim } from './store.js'
+import type { InboxRecord, InboundClaim, RouteInput } from './store.js'
 
 const LEASE_MS = 60_000
 const MAX_WAIT_MS = 24 * 60 * 60_000
@@ -34,11 +34,12 @@ export class InboxRuntime {
   }
 
   enqueue(binding: ChannelBinding, token: string, peerMessage: InboundClaim,
-    permission: ReceivePermission, request: DispatchRequest, accessVersion: string, title: string, requireAuto = false): boolean {
+    permission: ReceivePermission, request: DispatchRequest, accessVersion: string, title: string, requireAuto = false,
+    routeTrace?: Pick<RouteInput, 'userText' | 'decision' | 'strategy' | 'outcome'>): boolean {
     const result = this.runtime.store.enqueueInbound({
       ...peerMessage, interactionId: request.interactionId, targetId: request.targetId,
       title: request.text.trim().slice(0, 80) || title,
-      accessVersion, receivePermission: permission, payload: { request, permission, accessVersion, requireAuto },
+      accessVersion, receivePermission: permission, payload: { request, permission, accessVersion, requireAuto }, routeTrace,
     })
     if (result.accepted) {
       this.ownerContext = { epoch: binding.epoch, token }
@@ -146,14 +147,22 @@ export class InboxRuntime {
       requestId: request.requestId,
       text: request.text,
       stateRef: request.stateRef,
+      waitId: request.waitId,
+      assertCurrent: () => {
+        validate()
+        if (!this.runtime.targetAllowed(route, binding, 'interaction.reply')) throw invalidLease()
+      },
       reply: async ({ idempotencyKey, ...content }) => {
         validate()
         if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim() || idempotencyKey.length > 128) {
           throw new ChannelError('invalid_idempotency_key', '请提供稳定的回复幂等键。')
         }
         const key = createHash('sha256').update(JSON.stringify(['inbox', request.requestId, idempotencyKey])).digest('hex')
-        const queued = this.runtime.reply(route, binding, permission, token(), key, content, validate)
-        return await this.runtime.delivery.completed(queued.deliveryId) ?? queued
+        const queued = this.runtime.reply(route, binding, permission, token(), key, content, validate, request.requestId)
+        const completed = await this.runtime.delivery.completed(queued.deliveryId) ?? queued
+        if (completed.status === 'accepted') this.runtime.store.noteRouteReply(binding.epoch, binding.auth.ownerId,
+          request.requestId, content.text, Boolean(content.file), completed.deliveryId)
+        return completed
       },
       requestReply: async prompt => {
         validate()
@@ -164,11 +173,13 @@ export class InboxRuntime {
         if (previous && previous.status !== 'waiting') return { waitId, status: previous.status }
         const wait = previous?.prompt ?? normalizePrompt(prompt)
         const queue = () => this.runtime.reply(route, binding, permission, token(), waitId,
-          { text: wait.taskLabel + ' · ' + wait.text }, validate)
+          { text: wait.taskLabel + ' · ' + wait.text }, validate, request.requestId)
         const reply = previous ? queue() : store.commitInboxPrompt({ waitId, interactionId: request.interactionId,
           targetId: request.targetId, bindingEpoch: binding.epoch, peerId: binding.auth.ownerId, expiresAt: wait.expiresAt,
           prompt: { ...wait, routing: { permission, accessVersion } } }, queue)
         const delivery = await this.runtime.delivery.completed(reply.deliveryId)
+        if (delivery?.status === 'accepted') this.runtime.store.noteRouteReply(binding.epoch, binding.auth.ownerId,
+          request.requestId, wait.taskLabel + ' · ' + wait.text, false, delivery.deliveryId)
         if (delivery?.status === 'blocked') {
           store.finishReplyWait(waitId, 'cancelled')
           return { waitId, status: 'cancelled' }

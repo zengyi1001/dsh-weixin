@@ -32,6 +32,12 @@ export declare const roleEn: {
     roleModel: string;
     roleDefaultModel: string;
     roleNoModels: string;
+    roleTools: string;
+    roleToolsHint: string;
+    roleWeather: string;
+    roleWeatherHint: string;
+    roleWebSearch: string;
+    roleWebSearchHint: string;
     roleReasoning: string;
     roleDefaultReasoning: string;
     roleUnavailable: string;

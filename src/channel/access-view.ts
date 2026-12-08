@@ -8,6 +8,11 @@ export type ChannelPermission =
 export interface ChannelAccessView {
   ready: boolean
   smartRouting: boolean
+  routing?: {
+    source: 'built-in'
+    decisionMode: 'model-only'
+    recent: Array<{ at: number; decision: string; strategy: string; outcome: string; capability?: string; replied: boolean }>
+  }
   requests: Array<{
     id: string
     consumer: string

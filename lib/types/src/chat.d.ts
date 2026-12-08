@@ -5,9 +5,14 @@ import { type WeixinSettingsStore } from './settings.js';
 import { type Destination } from './tools.js';
 import { type DeliveryQueue } from './channel/delivery.js';
 import type { SqliteChannelStore } from './channel/store.js';
-type RouteInbound = (text: string, contextToken: string, messageId?: string) => Promise<boolean>;
+import type { AuthorizedCapability } from './channel/service.js';
+type RouteInbound = (text: string, contextToken: string, messageId: string, options: {
+    media: boolean;
+    clawbotConversationId: string;
+}) => Promise<boolean>;
 interface ChatRouting {
     routeInbound?: RouteInbound;
+    authorizedCapabilities?(): readonly AuthorizedCapability[];
     builtinInbox?: BuiltinInboxOptions | Promise<BuiltinInboxOptions | undefined>;
 }
 interface BuiltinInboxOptions {

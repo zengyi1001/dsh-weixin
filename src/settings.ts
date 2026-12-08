@@ -10,6 +10,8 @@ const ROLE_SETTINGS_KEY = 'dsh-weixin/role-settings' as CredentialKey
 const ROLE_SELECTION_KEY = 'dsh-weixin/role-selection' as CredentialKey
 export const MAX_PROMPT_LENGTH = 8_000
 export const DEFAULT_ROLE_ID = 'default'
+export const ROLE_TOOL_IDS = ['weather', 'web-search'] as const
+export type RoleToolId = typeof ROLE_TOOL_IDS[number]
 
 export interface WeixinSettings {
   readonly prompt: string
@@ -19,6 +21,7 @@ export interface WeixinSettings {
 export interface WeixinRole extends WeixinSettings {
   readonly id: string
   readonly name: string
+  readonly tools?: readonly RoleToolId[]
 }
 
 interface ModelOption {
@@ -121,6 +124,7 @@ export class WeixinSettingsStore {
     const input = asRecord(payload)
     const legacy = input.id === undefined && input.name === undefined
     const parsed = parseSettings(payload)
+    const tools = parseRoleTools(input.tools)
     const saving = this.saving.then(async () => {
       signal.throwIfAborted()
       const creating = !legacy && input.id === undefined
@@ -129,13 +133,16 @@ export class WeixinSettingsStore {
       const existing = this.role(id)
       if (!creating && !existing) throw new SettingsError('指定的角色不存在。', 'role-missing')
       const name = legacy ? existing!.name : validateName(input.name)
-      const next: WeixinRole = { id, name, ...parsed }
+      let next: WeixinRole = { id, name, ...parsed }
       if (next.model && !sameModel(next.model, existing?.model ?? null)) await this.validateModel(next.model, signal)
       signal.throwIfAborted()
       let persisted = this.rolesValue
       await this.ctx.credentials.modifyRecord(ROLE_SETTINGS_KEY, async current => {
         const latest = current?.kind === 'grant' ? parseRoles(current.payload) : this.rolesValue
-        if (!creating && !latest.some(role => role.id === id)) throw new SettingsError('指定的角色不存在。', 'role-missing')
+        const currentRole = latest.find(role => role.id === id)
+        if (!creating && !currentRole) throw new SettingsError('指定的角色不存在。', 'role-missing')
+        const selectedTools = tools ?? currentRole?.tools
+        if (selectedTools?.length) next = { ...next, tools: selectedTools }
         persisted = creating ? [...latest, next] : latest.map(role => role.id === id ? next : role)
         ensureUniqueNames(persisted)
         return { kind: 'grant', payload: { roles: persisted } }
@@ -206,7 +213,17 @@ function parseRole(value: unknown): WeixinRole {
   if (!value || typeof value !== 'object') throw new SettingsError('角色设置格式无效。')
   const item = value as Record<string, unknown>
   if (typeof item.id !== 'string' || !item.id || (item.id !== DEFAULT_ROLE_ID && !/^[\da-f-]{36}$/iu.test(item.id))) throw new SettingsError('角色设置格式无效。')
-  return { id: item.id, name: validateName(item.name), ...parseSettings(item) }
+  const tools = parseRoleTools(item.tools)
+  return { id: item.id, name: validateName(item.name), ...parseSettings(item), ...(tools?.length ? { tools } : {}) }
+}
+
+function parseRoleTools(value: unknown): RoleToolId[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > ROLE_TOOL_IDS.length
+    || value.some(tool => !ROLE_TOOL_IDS.some(id => id === tool))) {
+    throw new SettingsError('请选择受支持的角色工具。', 'role-tools-invalid')
+  }
+  return ROLE_TOOL_IDS.filter(id => value.includes(id))
 }
 
 function parseSettings(payload: unknown): WeixinSettings {

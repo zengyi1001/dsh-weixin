@@ -24,6 +24,9 @@ export const roleEn = {
   rolePolishBusy: 'Too many polish requests are running. Try again shortly.', rolePolishTimeout: 'The request timed out. Try again.',
   roleReplyPreview: 'Weixin reply preview', roleReplySample: 'How can I help today?',
   roleModel: 'Model', roleDefaultModel: 'Follow DSH default', roleNoModels: 'Add models in DSH Settings.',
+  roleTools: 'Tools', roleToolsHint: 'The connected Weixin account will ask you to approve each use.',
+  roleWeather: 'Live weather', roleWeatherHint: 'Check current weather for a place.',
+  roleWebSearch: 'Web search', roleWebSearchHint: 'Find current information on the web.',
   roleReasoning: 'Reasoning effort', roleDefaultReasoning: 'Follow the model default',
   roleUnavailable: 'Currently unavailable',
   roleModelUnavailable: 'This model is unavailable. Check DSH Settings.',
@@ -57,6 +60,9 @@ export const roleZh: Record<RoleLocaleKey, string> = {
   rolePolishBusy: '正在处理的润色请求较多，请稍后重试。', rolePolishTimeout: '润色超时，请重试。',
   roleReplyPreview: '微信回复预览', roleReplySample: '今天想聊些什么？',
   roleModel: '模型', roleDefaultModel: '跟随 DSH 默认模型', roleNoModels: '在 DSH 设置中添加可用模型。',
+  roleTools: '工具', roleToolsHint: '每次在微信中使用时，绑定账号都会请求你的确认。',
+  roleWeather: '实时天气', roleWeatherHint: '查询指定地点的当前天气。',
+  roleWebSearch: '网页搜索', roleWebSearchHint: '搜索网页以获取最新信息。',
   roleReasoning: '推理强度', roleDefaultReasoning: '跟随模型默认设置',
   roleUnavailable: '暂不可用',
   roleModelUnavailable: '所选模型不可用。请检查 DSH 的模型设置。',
@@ -87,6 +93,7 @@ interface RoleDraft {
   name: string
   prompt: string
   model: ModelSelection | null
+  tools?: readonly ('web-search' | 'weather')[]
 }
 
 interface Role extends RoleDraft { id: string }
@@ -98,14 +105,16 @@ interface RolesPage {
   models: ModelOption[]
 }
 
-const emptyDraft: RoleDraft = { name: '', prompt: '', model: null }
+const emptyDraft: RoleDraft = { name: '', prompt: '', model: null, tools: [] }
 const nameKey = (name: string): string => name.normalize('NFKC').trim().toLowerCase()
 const modelKey = (model: ModelSelection | null): string => model ? JSON.stringify([model.provider, model.model]) : ''
+const toolKey = (tools: RoleDraft['tools']): string => [...(tools ?? [])].sort().join(',')
 
 function differs(draft: RoleDraft, role: Role): boolean {
   return draft.name !== role.name || draft.prompt !== role.prompt
     || modelKey(draft.model) !== modelKey(role.model)
     || draft.model?.reasoningEffort !== role.model?.reasoningEffort
+    || toolKey(draft.tools) !== toolKey(role.tools)
 }
 
 interface PanelProps {
@@ -263,7 +272,7 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
     try {
       const result = await connection.rpc.call('/api', 'dsh-weixin/settings-save', {
         ...(selectedRole ? { id: selectedRole.id } : {}),
-        name: draft.name, prompt: draft.prompt, model: draft.model,
+        name: draft.name, prompt: draft.prompt, model: draft.model, tools: [...(draft.tools ?? [])],
       }, signal)
       if (signal.aborted) return
       if (!result.ok || !isRole(result.value)) {
@@ -428,6 +437,34 @@ export function WeixinRolesPanel({ connection, observedRoleId, t }: PanelProps) 
                   </label>
                 ) : null}
               </div>
+              <fieldset className="dswx-role-tools" disabled={pending !== null}>
+                <legend>{t('roleTools')}</legend>
+                <p className="dswx-role-tools-hint">{t('roleToolsHint')}</p>
+                <div className="dswx-role-tool-list">
+                  {([
+                    ['weather', 'roleWeather', 'roleWeatherHint'],
+                    ['web-search', 'roleWebSearch', 'roleWebSearchHint'],
+                  ] as const).map(([tool, title, hint]) => {
+                    const checked = (draft.tools ?? []).includes(tool)
+                    const inputId = `${headingId}-tool-${tool}`
+                    const hintId = `${inputId}-hint`
+                    return <label className="dswx-role-tool-row" key={tool} htmlFor={inputId}>
+                      <span className="dswx-role-tool-copy">
+                        <strong>{t(title)}</strong>
+                        <small id={hintId}>{t(hint)}</small>
+                      </span>
+                      <input id={inputId} type="checkbox" role="switch" checked={checked}
+                        aria-label={t(title)} aria-describedby={hintId}
+                        onChange={event => {
+                          const tools = new Set(draft.tools ?? [])
+                          if (event.currentTarget.checked) tools.add(tool)
+                          else tools.delete(tool)
+                          change({ tools: [...tools] })
+                        }} />
+                    </label>
+                  })}
+                </div>
+              </fieldset>
               {error && <p role="alert" className="dswx-role-error">{t(error)}</p>}
               {notice && <p role="status">{t(notice)}</p>}
               <div className="dswx-role-actions">
@@ -496,6 +533,8 @@ function isRole(value: unknown): value is Role {
   const role = value as Partial<Role>
   return typeof role.id === 'string' && typeof role.name === 'string'
     && typeof role.prompt === 'string' && (role.model === null || isModel(role.model))
+    && (role.tools === undefined || (Array.isArray(role.tools)
+      && role.tools.every(tool => tool === 'web-search' || tool === 'weather')))
 }
 
 function isModelOption(value: unknown): value is ModelOption {
@@ -554,6 +593,21 @@ const roleStyles = `
   .dswx-role-editor small, .dswx-role-count { color: var(--role-muted); font-size: 12px; font-weight: 400; }
   .dsh-weixin-roles .dswx-role-count { text-align: end; }
   .dswx-role-model-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 10px; }
+  .dswx-role-tools { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+  .dswx-role-tools legend { padding: 0; font-size: 13px; font-weight: 600; }
+  .dswx-role-tools-hint { color: var(--role-muted); font-size: 12px; line-height: 1.45; }
+  .dswx-role-tool-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 8px; }
+  .dswx-role-editor .dswx-role-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; padding: 10px 12px; border: 1px solid var(--role-border); border-radius: 9px; background: var(--role-surface); cursor: pointer; }
+  .dswx-role-tool-copy { display: grid; gap: 3px; min-width: 0; }
+  .dswx-role-editor .dswx-role-tool-copy strong { font-size: 13px; font-weight: 600; }
+  .dswx-role-editor .dswx-role-tool-copy small { line-height: 1.4; }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"] { appearance: none; position: relative; flex: none; width: 38px; min-width: 38px; min-height: 22px; height: 22px; padding: 0; border: 0; border-radius: 999px; background: var(--role-border); cursor: pointer; transition: background-color 140ms ease; }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]::before { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0003; transition: transform 140ms ease; }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]:checked { background: var(--role-accent); }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]:checked::before { transform: translateX(16px); }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]:focus-visible { outline: 2px solid var(--role-accent); outline-offset: 3px; }
+  .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]:disabled { cursor: not-allowed; opacity: .6; }
+  @media (prefers-reduced-motion: reduce) { .dswx-role-editor .dswx-role-tool-row input[type="checkbox"], .dswx-role-editor .dswx-role-tool-row input[type="checkbox"]::before { transition: none; } }
   .dswx-role-error { color: var(--dsw-alias-state-error-primary, #c62828); font-size: 13px; }
   .dswx-role-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   .dswx-role-commands { display: flex; flex-wrap: wrap; gap: 10px 22px; margin: 14px 0 0; font-size: 12px; color: var(--role-muted); }

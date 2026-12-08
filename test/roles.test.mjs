@@ -20,6 +20,8 @@ function makeFixture() {
   const sessionEvents = new Map()
   const events = new Map()
   const turns = []
+  const promptSections = []
+  const promptContexts = []
   const replies = []
   const ctx = {
     credentials: {
@@ -91,15 +93,35 @@ function makeFixture() {
     }
     setup({
       tools: { register: () => {}, restrict: () => {}, guard: () => {} },
-      systemPrompt: { section: section => { prompt = section.text } },
+      systemPrompt: { context: section => promptContexts.push(section), section: section => {
+        promptSections.push(section)
+        prompt = () => typeof section.text === 'function' ? section.text() : section.text
+      } },
       on: () => () => {},
     }, agent)
     return { agent, dispose: async () => {} }
   }
 
   const settings = new WeixinSettingsStore(ctx)
-  return { ctx, settings, records, histories, sessionEvents, events, turns, replies }
+  return { ctx, settings, records, histories, sessionEvents, events, turns, replies, promptSections, promptContexts }
 }
+
+const hasRolePrompt = (actual, rolePrompt) => actual.includes(rolePrompt)
+
+test('an empty role still gets a complete nonempty base system prompt', async () => {
+  const fixture = makeFixture()
+  const emptyRole = await fixture.settings.save({ name: 'Blank', prompt: '', model: null }, new AbortController().signal)
+  await writeRoleSelection(fixture.ctx, auth, 'alice', emptyRole.id)
+  await run(fixture, [[inbound(0, 'Hello')]])
+
+  assert.equal(fixture.turns.length, 1)
+  assert.ok(fixture.turns[0].prompt.trim().length > 0)
+  const clock = fixture.promptContexts.find(section => section.name === 'dsh-weixin:local-clock')
+  assert.equal(clock.required, true)
+  assert.match(clock.text(), /\d{4}-\d{2}-\d{2}/u)
+  assert.ok(fixture.promptSections.length > 0)
+  assert.ok(fixture.promptSections.every(section => section.complete === true))
+})
 
 const inbound = (id, text, sender = 'alice') => ({
   message_id: id, from_user_id: sender, context_token: `context-${sender}`,
@@ -142,7 +164,7 @@ async function run(fixture, batches, options = {}, beforeStop, runOptions) {
 
 test('ClawBot uses the shared inbox and delivery queue without mixing senders or role history', async t => {
   const fixture = makeFixture()
-  const { ctx, settings, turns, replies, records, histories } = fixture
+  const { ctx, settings, turns, replies, records, histories, promptSections } = fixture
   const store = await SqliteChannelStore.open(':memory:')
   const delivery = new DeliveryQueue(store)
   t.after(() => store.close())
@@ -169,10 +191,13 @@ test('ClawBot uses the shared inbox and delivery queue without mixing senders or
   assert.equal(store.hasInbound({ bindingEpoch: 'fixture-epoch', peerId: 'bob', messageId: '105' }), true)
   assert.equal(turns.length, 3)
   const byText = new Map(turns.map(turn => [turn.text, turn]))
-  assert.equal(byText.get('Other sender').prompt, 'Use role A.')
+  assert.ok(hasRolePrompt(byText.get('Other sender').prompt, 'Use role A.'))
   assert.notEqual(byText.get('Other sender').id, 'legacy-owner')
-  assert.equal(byText.get('Owner while B').prompt, 'Use role B.')
+  assert.ok(hasRolePrompt(byText.get('Owner while B').prompt, 'Use role B.'))
   assert.equal(byText.get('Owner back on A').id, 'legacy-owner')
+  assert.ok(hasRolePrompt(byText.get('Owner back on A').prompt, 'Use role A.'))
+  assert.ok(promptSections.every(section => section.complete === true))
+  assert.ok(turns.every(turn => typeof turn.prompt === 'string' && turn.prompt.trim().length > 0))
   assert.ok(replies.some(reply => reply.to === 'bob' && reply.token === 'context-bob' && reply.text.includes('Other sender')))
   assert.ok(replies.some(reply => reply.to === 'alice' && reply.token === 'context-alice' && reply.text.includes('Owner while B')))
   assert.equal(records.get(accountKey).payload.sessions.alice, 'legacy-owner')
@@ -249,14 +274,14 @@ test('keeps legacy settings and history under the default role and isolates A �
   assert.deepEqual(a1.history, ['History from before role support'])
   assert.notEqual(b1.id, a1.id)
   assert.deepEqual(b1.history, [])
-  assert.equal(b1.prompt, 'Use role B.')
+  assert.ok(hasRolePrompt(b1.prompt, 'Use role B.'))
   assert.deepEqual(b1.selection, model)
   assert.notEqual(bob.id, a1.id)
   assert.notEqual(bob.id, b1.id)
-  assert.equal(bob.prompt, legacy.prompt)
+  assert.ok(hasRolePrompt(bob.prompt, legacy.prompt))
   assert.equal(a2.id, a1.id)
   assert.deepEqual(a2.history, ['History from before role support', 'A first'])
-  assert.equal(a2.prompt, legacy.prompt)
+  assert.ok(hasRolePrompt(a2.prompt, legacy.prompt))
   assert.deepEqual(a2.selection, defaultModel)
   assert.ok(replies.some(reply => reply.text.includes('• 默认（当前）')))
   assert.ok(replies.some(reply => reply.text.includes('当前角色是「Writer」')))
@@ -273,7 +298,7 @@ test('keeps legacy settings and history under the default role and isolates A �
   await run(fixture, [[inbound(12, '/role'), inbound(13, 'B after restart')]])
   assert.equal(turns.at(-1).id, b1.id)
   assert.deepEqual(turns.at(-1).history, ['B first'])
-  assert.equal(turns.at(-1).prompt, 'Edited role B.')
+  assert.ok(hasRolePrompt(turns.at(-1).prompt, 'Edited role B.'))
   assert.ok(replies.some(reply => reply.text.includes('当前角色是「Editor」')))
   assert.ok(replies.some(reply => reply.text === '「Editor」\n\nReceived: B after restart'))
   assert.deepEqual(records.get('dsh-weixin/channel-settings').payload, legacy)
@@ -318,7 +343,22 @@ test('a saved schedule resumes the role that created it even after switching rol
     agent.followup({ id: 'scheduled-1', source: { kind: 'schedule' }, content: [{ type: 'text', text: 'Run report' }] })
   })
   assert.deepEqual(turns[0].history, ['Report role history'])
-  assert.equal(turns[0].prompt, 'Report only.')
+  assert.ok(hasRolePrompt(turns[0].prompt, 'Report only.'))
   assert.deepEqual(turns[0].selection, model)
   assert.ok(replies.some(reply => reply.text === '「Reporter」\n\nReceived: Run report'))
+})
+
+test('keeps role tool configuration isolated and preserves it on legacy saves', async () => {
+  const { ctx, settings } = makeFixture()
+  const signal = new AbortController().signal
+  await settings.save({ id: DEFAULT_ROLE_ID, name: '默认', prompt: '', model: null, tools: ['weather'] }, signal)
+  const role = await settings.save({ name: 'Research', prompt: '', model: null, tools: ['web-search'] }, signal)
+  await settings.save({ prompt: 'legacy update', model: null }, signal)
+  const restored = new WeixinSettingsStore(ctx)
+  await restored.load()
+  assert.deepEqual(restored.role(DEFAULT_ROLE_ID).tools, ['weather'])
+  assert.deepEqual(restored.role(role.id).tools, ['web-search'])
+  await restored.save({ ...role, tools: [] }, signal)
+  assert.equal(restored.role(role.id).tools, undefined)
+  await assert.rejects(async () => restored.save({ ...role, tools: ['shell'] }, signal), /受支持的角色工具/u)
 })

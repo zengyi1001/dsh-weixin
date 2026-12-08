@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto'
 
 const COMMAND = /^\/(approve|deny|answer)\s+([0-9a-f]{16})(?:\s+([\s\S]*))?$/u
 const WAIT_MS = 120_000
+const APPROVAL_LABELS = new Map([['weixin_weather', '实时天气'], ['weixin_web_search', '网页搜索']])
 
 type Pending = {
   accept(command: string, value: string): boolean
@@ -30,7 +31,7 @@ export class OwnerInteraction {
       const send = getSend()
       if (request.agent !== agent || !send) return next()
       const outcome = await this.request<'allowed-once' | 'rejected'>(request.signal, send, id => [
-        `DSH 请求批准 ${request.toolName}。`,
+        `DSH 请求批准 ${APPROVAL_LABELS.get(request.toolName) ?? request.toolName}。`,
         request.reason?.slice(0, 800),
         `两分钟内回复 /approve ${id} 批准一次，或 /deny ${id} 拒绝。`,
       ].filter(Boolean).join('\n'), (command, value) => {

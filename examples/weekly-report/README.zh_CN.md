@@ -1,17 +1,25 @@
-# 每周业务报告示例插件
+# 业务周报
 
-这个独立的 DSH 插件演示微信收件箱 API。收到“生成一份周报”等请求后，它会追问“本周”或“上周”，再生成一份包含销售、产品和官网数字的 Markdown 文件。报告和回复都明确标注为演示数据，数字是虚构示例。
+业务周报是一个独立的 DSH 插件。Web 和微信共用同一份报告记录，均可生成本周或上周的 Markdown 周报。报告中的销售、产品和官网数字为演示数据。
 
 ## 安装
 
-在本仓库根目录运行以下命令，将本地示例安装到 `web` profile：
+在 `dsh-weixin` 仓库根目录安装构建依赖、构建周报前端，再安装到 `web` profile：
 
 ```sh
-dsh plugin --profile web add "$(pwd)/examples/weekly-report"
+npm ci
+npm --prefix examples/weekly-report run build
+dsh plugin --profile web add "link:$(pwd)/examples/weekly-report"
 ```
 
-在 DSH Web 再启用 `dsh-weekly-report-example`，然后打开「微信 ClawBot → 连接 → 通道授权」批准「每周业务报告示例」。首次测试可以先绑定微信，再加载示例插件。
+重启 DSH Web 后，左侧会显示「业务周报」。升级旧版时，如果此前在 profile 的补丁中手动插入了 `dsh-weekly-report-example`，请先移除该条手动挂载，保留同名插件的包安装。插件的 bundle 会自动挂载它。
 
-## 使用和恢复
+## Web 使用
 
-在绑定的微信私聊中发送“生成一份每周业务报告”，收到追问后回复“本周”或“上周”。插件会把 Markdown 文件发回微信，并将同一文件写入 `~/.dsh/weekly-report-demo/`。文件名和内容由收件箱 `requestId` 与所选周期确定；回复使用相同依据生成的幂等键。进程重启后重新领取相同请求，会重建相同文件并以相同幂等键回传。
+在「业务周报」选择周期并生成报告。可以在页面预览、下载 Markdown，或打开之前在 Web 和微信生成的周报。Web 入口可独立使用。
+
+## 微信使用
+
+安装并绑定微信 ClawBot 后，在「微信 ClawBot → 连接 → 通道授权」批准「每周业务报告示例」。发送「生成一份每周业务报告」，收到追问后回复「本周」或「上周」，即可收到 Markdown 附件。
+
+报告保存在 DSH 数据目录的 `weekly-report-demo/` 下。微信回传以收件箱请求 ID 和所选周期生成幂等键，重试时沿用相同的文件名。

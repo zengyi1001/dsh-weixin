@@ -10,6 +10,19 @@ const permissionLabels = {
   'interaction.reply': '在当前任务中回复或追问',
 } as const
 
+const messagingPermissions = ['inbound.auto', 'interaction.reply', 'send.text'] as const
+
+const routeDecision: Record<string, string> = {
+  default: 'ClawBot 对话', invoke: '新开业务会话', continue: '续接业务会话', clarify: '等待确认', confirm: '确认澄清选项', repeatClarification: '继续澄清', catalog: '能力列表', failed: '分派失败',
+}
+const routeStrategy: Record<string, string> = {
+  scope: '通道范围', media: '媒体消息', choice: '用户确认', exact: '明确匹配', model: '模型判断',
+}
+const routeOutcome: Record<string, string> = {
+  handled: '已处理', selected: '已选中', queued: '已入箱', rejected: '未投递', unavailable: '暂不可用',
+}
+const routeTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+
 const statusLabels = { pending: '待审批', approved: '已授权', denied: '已拒绝', revoked: '已撤回' } as const
 type Decision = 'approved' | 'denied' | 'revoked'
 
@@ -68,7 +81,7 @@ export function ChannelAccessPanel({ connection }: { connection: ConnectionHandl
       <div aria-busy={pending}>
         <div className="channel-summary">
           <p className="dsh-weixin-hint">
-            {view ? `智能分派${view.smartRouting ? '已启用' : '未启用'}` : '正在读取通道状态'}
+            {view?.routing ? '内置 SuperAgent · 模型统一决策' : view ? `智能分派${view.smartRouting ? '已启用' : '未启用'}` : '正在读取通道状态'}
           </p>
           <button type="button" className="dsh-weixin-button dsh-weixin-button-quiet" disabled={pending} onClick={() => {
             setRequest(undefined)
@@ -76,6 +89,24 @@ export function ChannelAccessPanel({ connection }: { connection: ConnectionHandl
           }}>刷新</button>
         </div>
         {error && <p role="alert">{error}</p>}
+        {Boolean(view?.routing?.recent.length) && (
+          <details>
+            <summary>最近的路由决定</summary>
+            <ul className="channel-requests">
+              {view?.routing?.recent.map((entry, index) => (
+                <li key={`${entry.at}-${index}`}>
+                  <time>{routeTime.format(entry.at)}</time>
+                  {' · '}{routeDecision[entry.decision] ?? '路由决定'}
+                  {entry.capability && ` · ${entry.capability}`}
+                  <div className="dsh-weixin-hint">
+                    {routeStrategy[entry.strategy] ?? '内置路由'}{' · '}{routeOutcome[entry.outcome] ?? '已记录'}
+                    {entry.replied && ' · 微信接口已接受回复'}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
         {view && !view.ready && <p>微信通道服务暂不可用。</p>}
         {view?.ready && view.requests.length === 0 && <p>已安装的插件申请使用微信通道后，会显示在这里。</p>}
         {view && view.requests.length > 0 && (
@@ -89,7 +120,9 @@ export function ChannelAccessPanel({ connection }: { connection: ConnectionHandl
                 <p className="dsh-weixin-hint">{item.source}</p>
                 {item.description && <p>{item.description}</p>}
                 <ul className="channel-permissions">
-                  {item.permissions.map(permission => <li key={permission}>{permissionLabels[permission]}</li>)}
+                  {item.permissions.length === messagingPermissions.length && messagingPermissions.every(permission => item.permissions.includes(permission))
+                    ? <li>通过微信接收请求、回复并主动发送文字</li>
+                    : item.permissions.map(permission => <li key={permission}>{permissionLabels[permission]}</li>)}
                 </ul>
                 {item.status === 'pending' && <div className="channel-actions">
                   <button type="button" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending}

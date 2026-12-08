@@ -1,5 +1,6 @@
 import type { AccessSpec, ChannelPermission, DeliveryReceipt, DeliveryStatus, ReplyWaitReceipt, RouteTarget } from './contract.js';
 import type { ConsumerSpec } from './contract.js';
+import type { MessageHistoryDetails, MessageHistoryPage, MessageRecordInput } from './message-history.js';
 export type AccessRequestStatus = 'pending' | 'approved' | 'denied' | 'revoked';
 export type ReplyWaitStatus = ReplyWaitReceipt['status'];
 export type ReceivePermission = Extract<ChannelPermission, 'inbound.explicit' | 'inbound.auto'>;
@@ -90,6 +91,33 @@ export interface ReplyWaitRecord extends ReplyWaitInput {
     status: ReplyWaitStatus;
     answeredAt?: number;
 }
+export interface RouteInput {
+    bindingEpoch: string;
+    peerId: string;
+    messageId: string;
+    requestId?: string;
+    targetId?: string;
+    interactionId?: string;
+    userText: string;
+    decision: string;
+    strategy: string;
+    outcome: string;
+    accessVersion?: string;
+}
+export interface RouteRecord {
+    messageId: string;
+    requestId?: string;
+    targetId?: string;
+    interactionId?: string;
+    userText: string;
+    replyText?: string;
+    hasFile: boolean;
+    decision: string;
+    strategy: string;
+    outcome: string;
+    createdAt: number;
+    accessVersion?: string;
+}
 /**
  * Durable channel metadata store. The SQLite module is loaded only by `open`,
  * so importing the channel contract remains safe on older Node 22 runtimes.
@@ -101,6 +129,39 @@ export declare class SqliteChannelStore {
     close(): void;
     private migrate;
     private transaction;
+    /** Persist only bounded conversational metadata; media bytes and paths are never accepted here. */
+    putRoute(input: RouteInput): void;
+    hasSelectedClawbot(input: {
+        bindingEpoch: string;
+        peerId: string;
+        messageId: string;
+    }): boolean;
+    clearRoutingHistory(bindingEpoch: string, peerId: string): void;
+    listRoutes(bindingEpoch: string, peerId: string, limit?: number): RouteRecord[];
+    noteRouteReply(bindingEpoch: string, peerId: string, requestId: string, text: string | undefined, hasFile: boolean, deliveryId?: string): void;
+    linkClawbotRoute(bindingEpoch: string, peerId: string, messageId: string, requestId: string, interactionId: string, outcome: 'queued' | 'rejected'): void;
+    /** Record bounded text/attachment labels. Raw peer IDs remain private to SQLite. */
+    recordMessage(input: MessageRecordInput): void;
+    updateMessageStatus(bindingEpoch: string, id: string, status: string): void;
+    listMessages(bindingEpoch: string, filter?: {
+        direction?: 'inbound' | 'outbound';
+        before?: string;
+        limit?: number;
+    }): MessageHistoryPage;
+    messageDetails(bindingEpoch: string, id: string): MessageHistoryDetails | undefined;
+    private messageEntry;
+    private routeSnapshot;
+    private snapshotMessageRoute;
+    private encodeMessageCursor;
+    private decodeMessageCursor;
+    private backfillMessageLedger;
+    private pruneRoutes;
+    readRoutingClarification(bindingEpoch: string, peerId: string): unknown;
+    writeRoutingClarification(bindingEpoch: string, peerId: string, payload: {
+        text: string;
+        choices: unknown[];
+    }, expiresAt: number): void;
+    clearRoutingClarification(bindingEpoch: string, peerId: string): void;
     putConsumer(spec: ConsumerSpec): void;
     getConsumer(consumerId: string): ConsumerSpec | undefined;
     putTarget(target: RouteTarget, consumerId?: string): void;
@@ -129,7 +190,7 @@ export declare class SqliteChannelStore {
         bindingEpoch: string;
         targetId?: string;
     }): GrantInput[];
-    claimInbound(input: InboundClaim): boolean;
+    claimInbound(input: InboundClaim, onClaim?: () => void): boolean;
     hasInbound(input: {
         bindingEpoch: string;
         peerId: string;
@@ -145,6 +206,8 @@ export declare class SqliteChannelStore {
         receivePermission?: ReceivePermission;
         payload: unknown;
         receivedAt?: number;
+        routeTrace?: Pick<RouteInput, 'userText' | 'decision' | 'strategy' | 'outcome'>;
+        linkClawbot?: boolean;
     }): {
         accepted: boolean;
         duplicate: boolean;

@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.client.json",
+  "compilerOptions": { "rootDir": "." },
+  "include": ["client.tsx", "client-*.ts", "tsdown.config.ts"]
+}

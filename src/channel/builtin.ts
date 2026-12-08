@@ -72,6 +72,7 @@ export class BuiltinInboxConsumer {
       interactionId: message.conversationId,
       destinationRef: message.peerId,
       title: clawbotCapability.title,
+      linkClawbot: true,
       // Never persist iLink context or transport credentials here.
       payload: { roleId: message.roleId, content: message.content } satisfies StoredPayload,
     })

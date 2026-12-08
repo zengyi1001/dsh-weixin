@@ -10,6 +10,7 @@ import { sendAttachment } from './media.js'
 import { polishPrompt } from './prompt-polish.js'
 import { DEFAULT_ROLE_ID, parsePolishInput, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
 import { mimeForName, resolveWorkspace } from './tools.js'
+import { recordDirectSend, type MessageHistoryDetails, type MessageHistoryPage } from './channel/message-history.js'
 import { ChannelError, deliveryFileNameValid } from './channel/delivery.js'
 import { ChannelInbound } from './channel/inbound.js'
 import { ChannelRuntime, WeixinChannelService, type ChannelBinding } from './channel/service.js'
@@ -20,7 +21,7 @@ import type { ChannelAccessView } from './channel/access-view.js'
 const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
 const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish', 'channel-access', 'channel-decide'] as const
+const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish', 'channel-access', 'channel-decide', 'message-history'] as const
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 type Action = typeof ACTIONS[number]
 
@@ -41,7 +42,7 @@ interface RolesPage extends SettingsPage {
   activeRoleId: string | null
 }
 
-type ActionResult = BindingStatus | RolesPage | WeixinRole | ChannelAccessView | { activeRoleId: string } | { prompt: string }
+type ActionResult = BindingStatus | RolesPage | WeixinRole | ChannelAccessView | MessageHistoryPage | MessageHistoryDetails | { activeRoleId: string } | { prompt: string }
 
 interface Binding {
   abort: AbortController
@@ -51,7 +52,6 @@ interface Binding {
 }
 
 export interface Config {
-  channelModelRouting?: boolean
   ownerInteractions?: boolean
   ownerScheduledPush?: boolean
   ownerWorkspace?: string
@@ -78,7 +78,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
   let pushing: Promise<void> | undefined
   let channel: ChannelRuntime | undefined
   let channelInbound: ChannelInbound | undefined
-  const modelRouter = config.channelModelRouting !== false ? createChannelModelRouter(ctx) : undefined
+  const modelRouter = createChannelModelRouter(ctx)
   let initializationFailed = false
   const options: ChatOptions = {
     ownerInteractions: config.ownerInteractions === true,
@@ -196,11 +196,15 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         settings, {
           builtinInbox: channelReady.then(() => channel && epoch
             ? { store: channel.store, delivery: channel.delivery, bindingEpoch: epoch } : undefined),
-          routeInbound: async (text, token, messageId) => {
+          authorizedCapabilities: () => {
+            const active = currentChannelBinding()
+            return active && active.epoch === epoch ? channel?.authorizedCapabilities(active) ?? [] : []
+          },
+          routeInbound: async (text, token, messageId, input) => {
             await channelReady
             const active = currentChannelBinding()
             if (!active || active.epoch !== epoch || signal.aborted || !channelInbound) return false
-            return channelInbound.receive(active, text, token, messageId)
+            return channelInbound.receive(active, text, token, messageId, input)
           },
         }).catch((error: unknown) => {
         if (signal.aborted) return
@@ -299,6 +303,21 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     finally { refreshingBinding = undefined }
   }
 
+  function channelAccess(): ChannelAccessView {
+    const view = channel?.accessView(true) ?? { ready: false, smartRouting: false, requests: [] }
+    const binding = currentChannelBinding()
+    if (!binding || !channel) return view
+    const runtime = channel
+    const recent = runtime.store.listRoutes(binding.epoch, binding.auth.ownerId, 8).reverse().map(record => {
+      const target = record.targetId ? runtime.targets.get(record.targetId) : undefined
+      const allowed = target && (runtime.targetAllowed(target, binding, 'inbound.auto') || runtime.targetAllowed(target, binding, 'inbound.explicit'))
+      const capability = record.decision === 'default' ? clawbotCapability.title : allowed ? target.target.title : undefined
+      return { at: record.createdAt, decision: record.decision, strategy: record.strategy,
+        outcome: record.outcome, capability, replied: Boolean(record.replyText || record.hasFile) }
+    })
+    return { ...view, routing: { source: 'built-in', decisionMode: 'model-only', recent } }
+  }
+
   async function disconnect(): Promise<void> {
     if (disconnecting) return disconnecting
     if (!account) return
@@ -313,6 +332,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         if (account) connect(account, bindingEpoch)
         throw error
       }
+      if (bindingEpoch && account?.ownerId) channel?.store.clearRoutingHistory(bindingEpoch, account.ownerId)
       account = undefined
       bindingEpoch = undefined
       polling = undefined
@@ -414,9 +434,29 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         const input = parsePolishInput(payload)
         return polishPrompt(ctx, input, AbortSignal.any([lifetime.signal, requestSignal]))
       }
+      case 'message-history': {
+        await channelReady
+        const binding = currentChannelBinding()
+        const query = (payload ?? {}) as { id?: unknown; direction?: unknown; before?: unknown }
+        if (query.id !== undefined) {
+          if (typeof query.id !== 'string' || !query.id || query.id.length > 256) {
+            throw new ChannelError('invalid_history', '消息记录请求无效。')
+          }
+          const detail = binding && channel?.store.messageDetails(binding.epoch, query.id)
+          if (!detail) throw new ChannelError('message_not_found', '这条消息已不可用。')
+          return detail
+        }
+        if ((query.direction !== undefined && query.direction !== 'inbound' && query.direction !== 'outbound')
+          || (query.before !== undefined && (typeof query.before !== 'string' || !query.before || query.before.length > 256))) {
+          throw new ChannelError('invalid_history', '消息记录筛选无效。')
+        }
+        return binding && channel ? channel.store.listMessages(binding.epoch, {
+          direction: query.direction, before: query.before, limit: 40,
+        }) : { items: [] }
+      }
       case 'channel-access':
         await channelReady
-        return channel?.accessView(Boolean(ctx.get('weixinChannelRouter') ?? modelRouter)) ?? { ready: false, smartRouting: false, requests: [] }
+        return channelAccess()
       case 'channel-decide': {
         await channelReady
         const { id, decision } = (payload ?? {}) as { id?: unknown; decision?: unknown }
@@ -425,7 +465,7 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
           throw new ChannelError('invalid_access', '这项微信通道申请无效。')
         }
         channel.decideAccess(id, decision)
-        return channel.accessView(Boolean(ctx.get('weixinChannelRouter') ?? modelRouter))
+        return channelAccess()
       }
     }
     return status
@@ -489,11 +529,19 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
         if (text) {
           const characters = Array.from(text)
           for (let offset = 0; offset < characters.length; offset += 2000) {
-            await sendText(auth, target.to, characters.slice(offset, offset + 2000).join(''), target.contextToken, signal)
+            const chunk = characters.slice(offset, offset + 2000).join('')
+            await recordDirectSend(channel && bindingEpoch ? { store: channel.store, bindingEpoch } : undefined,
+              { peerId: target.to, source: 'DSH Web 推送', text: chunk },
+              () => sendText(auth, target.to, chunk, target.contextToken, signal))
             textSent = true
           }
         }
-        if (attachment) await sendAttachment(auth, target, attachment, signal)
+        if (attachment) {
+          const file = attachment
+          await recordDirectSend(channel && bindingEpoch ? { store: channel.store, bindingEpoch } : undefined,
+            { peerId: target.to, source: 'DSH Web 推送', attachments: [file.name] },
+            () => sendAttachment(auth, target, file, signal))
+        }
       } catch {
         throw new PushError(textSent ? '部分内容可能已发送，请在微信中查看。' : '微信推送失败，请回到微信发一条新消息后重试。')
       }

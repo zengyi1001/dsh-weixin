@@ -19,6 +19,11 @@ export interface ConsumerRegistration {
     version: string;
     description?: string;
 }
+export interface AuthorizedCapability {
+    plugin: string;
+    capability: string;
+    description: string;
+}
 export interface CapabilityRegistration {
     capabilityId: string;
     title: string;
@@ -45,6 +50,8 @@ export interface ConsumerHandle {
     getAccess(): ChannelAccessView['requests'];
     sendToOwner(message: DeliveryContent & {
         idempotencyKey: string;
+        retryIfUnsent?: boolean;
+        targetId?: string;
     }): DeliveryReceipt;
     getDelivery(deliveryId: string): DeliveryReceipt | undefined;
 }
@@ -55,6 +62,10 @@ export interface WeixinChannel {
 declare module '@deepseek-ai/cordis' {
     interface Context {
         weixinChannel: WeixinChannel;
+    }
+    interface Events {
+        /** Whether an authorized business integration forwards native Schedule results for this binding. @mode bail */
+        'weixin/schedule-result-forwarding'(): true | undefined;
     }
 }
 export interface RegisteredTarget {
@@ -92,13 +103,14 @@ export declare class ChannelRuntime {
     decideAccess(id: string, status: 'approved' | 'denied' | 'revoked'): void;
     webPush(content: DeliveryContent, key: string, signal: AbortSignal): Promise<DeliveryReceipt | undefined>;
     targetAllowed(route: RegisteredTarget, binding: ChannelBinding, permission: ChannelPermission): boolean;
+    authorizedCapabilities(binding: ChannelBinding): AuthorizedCapability[];
     targetAccessVersion(route: RegisteredTarget): string;
     savedTargetAllowed(saved: {
         target: RouteTarget;
         accessVersion: string;
     }, binding: ChannelBinding, permission: ChannelPermission): boolean;
-    reply(route: RegisteredTarget, binding: ChannelBinding, permission: ChannelPermission, contextToken: string | undefined, key: string, content: DeliveryContent, validateClaim?: () => void): DeliveryReceipt;
-    notify(binding: ChannelBinding, contextToken: string, key: string, text: string): void;
+    reply(route: RegisteredTarget, binding: ChannelBinding, permission: ChannelPermission, contextToken: string | undefined, key: string, content: DeliveryContent, validateClaim?: () => void, requestId?: string): DeliveryReceipt;
+    notify(binding: ChannelBinding, contextToken: string, key: string, text: string, requestId?: string): void;
     requireBinding(): ChannelBinding;
     assertRegisteredRoute(route: RegisteredTarget): void;
     private deliveryInput;

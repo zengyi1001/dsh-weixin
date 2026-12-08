@@ -3,6 +3,8 @@ import type {
   AccessSpec, ChannelPermission, DeliveryReceipt, DeliveryStatus, ReplyWaitReceipt, RouteTarget,
 } from './contract.js'
 import type { ConsumerSpec } from './contract.js'
+import type { MessageHistoryDetails, MessageHistoryEntry, MessageHistoryPage, MessageRecordInput } from './message-history.js'
+import { createHash } from 'node:crypto'
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'denied' | 'revoked'
 export type ReplyWaitStatus = ReplyWaitReceipt['status']
@@ -69,12 +71,31 @@ export interface ReplyWaitInput {
   createdAt?: number
 }
 export interface ReplyWaitRecord extends ReplyWaitInput { status: ReplyWaitStatus; answeredAt?: number }
+export interface RouteInput {
+  bindingEpoch: string; peerId: string; messageId: string; requestId?: string; targetId?: string;
+  interactionId?: string; userText: string; decision: string; strategy: string; outcome: string; accessVersion?: string
+}
+export interface RouteRecord {
+  messageId: string; requestId?: string; targetId?: string; interactionId?: string;
+  userText: string; replyText?: string; hasFile: boolean; decision: string; strategy: string;
+  outcome: string; createdAt: number; accessVersion?: string
+}
 
 const now = () => Date.now()
 const json = (value: unknown) => JSON.stringify(value)
+const scopedMessageId = (bindingEpoch: string, peerId: string, direction: string, id: string) =>
+  `m_${createHash('sha256').update(`${bindingEpoch}\0${peerId}\0${direction}\0${id}`).digest('hex').slice(0, 32)}`
+const safeRouteText = (value: string | undefined, max: number) => value?.slice(0, max)
+  .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
+  .replace(/\b(api[_-]?key|access[_-]?token|secret|password|credential)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
 const MAX_INBOX_AGE_MS = 24 * 60 * 60_000
 const MAX_INBOX_ATTEMPTS = 6
 const MAX_ACTIVE_INBOX_ITEMS = 100
+const safeMessageText = (value: string | undefined, max: number) => value?.slice(0, max)
+  .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
+  .replace(/\b(api[_-]?key|access[_-]?token|secret|password|credential)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+  .replace(/\b(approval|approve|permission)[-_ ]?(?:id|token)\s*[:=]?\s*[A-Za-z0-9._:-]+/gi, '$1=[redacted]')
+  .replace(/(\/(?:approve|deny|answer)\s+)[0-9a-f]{16}/gi, '$1[redacted]')
 
 /**
  * Durable channel metadata store. The SQLite module is loaded only by `open`,
@@ -99,7 +120,7 @@ export class SqliteChannelStore {
 
   private migrate(): void {
     const version = this.db.prepare('PRAGMA user_version').get() as { user_version: number }
-    if (version.user_version > 2) throw new Error(`Unsupported channel database version ${version.user_version}`)
+    if (version.user_version > 4) throw new Error(`Unsupported channel database version ${version.user_version}`)
     this.db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA journal_mode = WAL;
@@ -160,8 +181,40 @@ export class SqliteChannelStore {
       );
       CREATE INDEX IF NOT EXISTS inbound_inbox_conversation ON inbound_inbox(binding_epoch, peer_id, interaction_id, created_at, inbox_id);
       CREATE INDEX IF NOT EXISTS inbound_inbox_ready ON inbound_inbox(status, available_at, lease_until);
+      CREATE TABLE IF NOT EXISTS route_records (
+        binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL, message_id TEXT NOT NULL,
+        request_id TEXT, target_id TEXT, interaction_id TEXT, user_text TEXT NOT NULL,
+        reply_text TEXT, has_file INTEGER NOT NULL DEFAULT 0, decision TEXT NOT NULL,
+        strategy TEXT NOT NULL, outcome TEXT NOT NULL, created_at INTEGER NOT NULL, access_version TEXT, reply_sequence INTEGER NOT NULL DEFAULT -1,
+        PRIMARY KEY(binding_epoch, peer_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS route_records_request ON route_records(binding_epoch, peer_id, request_id);
+      CREATE INDEX IF NOT EXISTS route_records_age ON route_records(created_at);
+      CREATE TABLE IF NOT EXISTS routing_clarifications (
+        binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL, payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
+        PRIMARY KEY(binding_epoch,peer_id)
+      );
+      CREATE TABLE IF NOT EXISTS message_ledger (
+        ledger_id TEXT PRIMARY KEY, original_id TEXT NOT NULL, public_id TEXT NOT NULL, binding_epoch TEXT NOT NULL, peer_id TEXT NOT NULL,
+        direction TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, text TEXT, attachments_json TEXT NOT NULL,
+        request_id TEXT, created_at INTEGER NOT NULL, route_json TEXT,
+        UNIQUE(binding_epoch,peer_id,direction,public_id)
+      );
+      CREATE INDEX IF NOT EXISTS message_ledger_page ON message_ledger(binding_epoch,created_at DESC,public_id DESC);
+      CREATE INDEX IF NOT EXISTS message_ledger_request ON message_ledger(binding_epoch,peer_id,request_id);
     `)
-    if (version.user_version < 2) this.db.exec('PRAGMA user_version = 2')
+    const routeColumns = this.db.prepare('PRAGMA table_info(route_records)').all() as Array<{ name: string }>
+    if (!routeColumns.some(column => column.name === 'access_version')) this.db.exec('ALTER TABLE route_records ADD COLUMN access_version TEXT')
+    if (!routeColumns.some(column => column.name === 'reply_sequence')) {
+      this.db.exec('ALTER TABLE route_records ADD COLUMN reply_sequence INTEGER NOT NULL DEFAULT -1')
+    }
+    const messageColumns = this.db.prepare('PRAGMA table_info(message_ledger)').all() as Array<{ name: string }>
+    if (!messageColumns.some(column => column.name === 'original_id')) this.db.exec("ALTER TABLE message_ledger ADD COLUMN original_id TEXT NOT NULL DEFAULT ''")
+    if (version.user_version < 4) this.transaction(() => {
+      this.backfillMessageLedger()
+      this.db.exec('PRAGMA user_version = 4')
+    })
+    this.pruneRoutes()
   }
 
   private transaction<T>(work: () => T): T {
@@ -174,6 +227,216 @@ export class SqliteChannelStore {
       this.db.exec('ROLLBACK')
       throw error
     }
+  }
+
+  /** Persist only bounded conversational metadata; media bytes and paths are never accepted here. */
+  putRoute(input: RouteInput): void {
+    const clip = (value: string | undefined, max: number) => value?.slice(0, max)
+    this.db.prepare(`INSERT OR IGNORE INTO route_records
+      (binding_epoch,peer_id,message_id,request_id,target_id,interaction_id,user_text,decision,strategy,outcome,created_at,access_version)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(input.bindingEpoch, input.peerId, input.messageId,
+      clip(input.requestId, 200) ?? null, clip(input.targetId, 200) ?? null, clip(input.interactionId, 200) ?? null,
+      safeRouteText(input.userText, 4000) ?? '', clip(input.decision, 160) ?? '', clip(input.strategy, 160) ?? '',
+      clip(input.outcome, 160) ?? '', now(), clip(input.accessVersion, 200) ?? null)
+    this.pruneRoutes()
+    this.snapshotMessageRoute(input.bindingEpoch, input.peerId, input.messageId)
+  }
+
+  hasSelectedClawbot(input: { bindingEpoch: string; peerId: string; messageId: string }): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM route_records WHERE binding_epoch=? AND peer_id=? AND message_id=?
+      AND decision='default' AND outcome='selected'`).get(input.bindingEpoch, input.peerId, input.messageId))
+  }
+
+  clearRoutingHistory(bindingEpoch: string, peerId: string): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM route_records WHERE binding_epoch=? AND peer_id=?').run(bindingEpoch, peerId)
+      this.clearRoutingClarification(bindingEpoch, peerId)
+    })
+  }
+
+  listRoutes(bindingEpoch: string, peerId: string, limit = 20): RouteRecord[] {
+    this.pruneRoutes()
+    const count = Math.max(1, Math.min(100, Math.trunc(limit)))
+    const rows = this.db.prepare(`SELECT * FROM route_records WHERE binding_epoch=? AND peer_id=?
+      ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(bindingEpoch, peerId, count).reverse() as any[]
+    return rows.map(row => ({ messageId: row.message_id, ...(row.request_id == null ? {} : { requestId: row.request_id }),
+      ...(row.target_id == null ? {} : { targetId: row.target_id }), ...(row.interaction_id == null ? {} : { interactionId: row.interaction_id }),
+      userText: row.user_text, ...(row.reply_text == null ? {} : { replyText: row.reply_text }), hasFile: !!row.has_file,
+      decision: row.decision, strategy: row.strategy, outcome: row.outcome, createdAt: row.created_at,
+      ...(row.access_version == null ? {} : { accessVersion: row.access_version }) }))
+  }
+
+  noteRouteReply(bindingEpoch: string, peerId: string, requestId: string, text: string | undefined,
+    hasFile: boolean, deliveryId?: string): void {
+    const delivery = deliveryId ? this.db.prepare(`SELECT rowid AS sequence FROM outbound_deliveries
+      WHERE delivery_id=? AND binding_epoch=? AND peer_id=? AND status='accepted'`)
+      .get(deliveryId, bindingEpoch, peerId) as { sequence: number } | undefined : undefined
+    const sequence = delivery?.sequence ?? 0
+    if (deliveryId && !delivery) return
+    const preview = safeRouteText(text, 4000) || null
+    this.db.prepare(`UPDATE route_records SET
+      reply_text=CASE WHEN ? IS NOT NULL AND reply_sequence<? THEN ? ELSE reply_text END,
+      reply_sequence=CASE WHEN ? IS NOT NULL THEN MAX(reply_sequence,?) ELSE reply_sequence END,
+      has_file=MAX(has_file,?) WHERE rowid=(SELECT rowid FROM route_records WHERE binding_epoch=? AND peer_id=?
+        AND request_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1)`)
+      .run(preview, sequence, preview, preview, sequence, hasFile ? 1 : 0, bindingEpoch, peerId, requestId)
+  }
+
+  linkClawbotRoute(bindingEpoch: string, peerId: string, messageId: string, requestId: string,
+    interactionId: string, outcome: 'queued' | 'rejected'): void {
+    this.db.prepare(`UPDATE route_records SET request_id=?,interaction_id=?,outcome=?
+      WHERE binding_epoch=? AND peer_id=? AND message_id=? AND decision='default'`)
+      .run(requestId.slice(0, 200), interactionId.slice(0, 200), outcome, bindingEpoch, peerId, messageId)
+    this.snapshotMessageRoute(bindingEpoch, peerId, messageId)
+  }
+
+  /** Record bounded text/attachment labels. Raw peer IDs remain private to SQLite. */
+  recordMessage(input: MessageRecordInput): void {
+    if (!input.bindingEpoch || !input.peerId || !input.id) return
+    const rawId = input.id.slice(0, 500)
+    const publicId = scopedMessageId(input.bindingEpoch, input.peerId, input.direction, rawId)
+    const ledgerId = `msg_${createHash('sha256').update(`${input.bindingEpoch}\0${input.peerId}\0${input.direction}\0${rawId}`).digest('hex')}`
+    const at = Number.isFinite(input.createdAt) ? Math.trunc(input.createdAt!) : now()
+    const attachments = (input.attachments ?? []).slice(0, 20).map(item => safeMessageText(item, 300) ?? '')
+    const route = input.direction === 'inbound' ? this.routeSnapshot(input.bindingEpoch, input.peerId, rawId) : undefined
+    this.db.prepare(`INSERT INTO message_ledger(ledger_id,original_id,public_id,binding_epoch,peer_id,direction,source,status,text,attachments_json,request_id,created_at,route_json)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(binding_epoch,peer_id,direction,public_id) DO UPDATE SET
+      status=excluded.status, text=COALESCE(message_ledger.text,excluded.text), attachments_json=CASE WHEN message_ledger.attachments_json='[]' THEN excluded.attachments_json ELSE message_ledger.attachments_json END,
+      request_id=COALESCE(message_ledger.request_id,excluded.request_id), route_json=COALESCE(message_ledger.route_json,excluded.route_json)`)
+      .run(ledgerId, rawId, publicId, input.bindingEpoch, input.peerId, input.direction, safeMessageText(input.source, 80) ?? 'unknown',
+        safeMessageText(input.status, 80) ?? 'unknown', safeMessageText(input.text, 6000) ?? null, json(attachments),
+        safeMessageText(input.requestId, 200) ?? null, at, route ? json(route) : null)
+  }
+
+  updateMessageStatus(bindingEpoch: string, id: string, status: string): void {
+    this.db.prepare("UPDATE message_ledger SET status=? WHERE binding_epoch=? AND original_id=? AND direction='outbound'")
+      .run(safeMessageText(status, 80) ?? 'unknown', bindingEpoch, id)
+  }
+
+  listMessages(bindingEpoch: string, filter: { direction?: 'inbound' | 'outbound'; before?: string; limit?: number } = {}): MessageHistoryPage {
+    const limit = Math.max(1, Math.min(100, Math.trunc(filter.limit ?? 50)))
+    const where = ['m.binding_epoch=?'], args: SQLInputValue[] = [bindingEpoch]
+    if (filter.direction) { where.push('m.direction=?'); args.push(filter.direction) }
+    if (filter.before) {
+      const cursor = this.decodeMessageCursor(filter.before)
+      if (cursor) { where.push('(m.created_at<? OR (m.created_at=? AND m.public_id<?))'); args.push(cursor.at, cursor.at, cursor.id) }
+    }
+    const rows = this.db.prepare(`SELECT m.*, d.status AS delivery_status,json_extract(c.spec_json,'$.title') AS consumer_title FROM message_ledger m
+      LEFT JOIN outbound_deliveries d ON m.direction='outbound' AND d.delivery_id=m.original_id AND d.binding_epoch=m.binding_epoch AND d.peer_id=m.peer_id
+      LEFT JOIN consumers c ON c.consumer_id=CASE WHEN d.consumer_id LIKE 'reply:%' THEN substr(d.consumer_id,7) ELSE d.consumer_id END
+      WHERE ${where.join(' AND ')} ORDER BY m.created_at DESC,m.public_id DESC LIMIT ?`).all(...args, limit + 1) as any[]
+    const more = rows.length > limit
+    const items = rows.slice(0, limit).map(row => this.messageEntry(row))
+    return { items, ...(more && items.length ? { nextCursor: this.encodeMessageCursor(rows[limit - 1].created_at, rows[limit - 1].public_id) } : {}) }
+  }
+
+  messageDetails(bindingEpoch: string, id: string): MessageHistoryDetails | undefined {
+    const row = this.db.prepare(`SELECT m.*,d.status AS delivery_status,json_extract(c.spec_json,'$.title') AS consumer_title FROM message_ledger m LEFT JOIN outbound_deliveries d
+      ON m.direction='outbound' AND d.delivery_id=m.original_id AND d.binding_epoch=m.binding_epoch AND d.peer_id=m.peer_id
+      LEFT JOIN consumers c ON c.consumer_id=CASE WHEN d.consumer_id LIKE 'reply:%' THEN substr(d.consumer_id,7) ELSE d.consumer_id END
+      WHERE m.binding_epoch=? AND m.public_id=? LIMIT 1`).get(bindingEpoch, id) as any
+    if (!row) return undefined
+    const message = this.messageEntry(row)
+    const requestId = message.requestId ?? message.route?.requestId
+    if (!requestId) return { message, related: [] }
+    const relatedRows = this.db.prepare(`SELECT m.*,d.status AS delivery_status,json_extract(c.spec_json,'$.title') AS consumer_title FROM message_ledger m LEFT JOIN outbound_deliveries d
+      ON m.direction='outbound' AND d.delivery_id=m.original_id AND d.binding_epoch=m.binding_epoch AND d.peer_id=m.peer_id
+      LEFT JOIN consumers c ON c.consumer_id=CASE WHEN d.consumer_id LIKE 'reply:%' THEN substr(d.consumer_id,7) ELSE d.consumer_id END
+      WHERE m.binding_epoch=? AND m.peer_id=? AND m.public_id!=? AND (m.request_id=? OR json_extract(m.route_json,'$.requestId')=?)
+      ORDER BY m.created_at DESC,m.public_id DESC LIMIT 100`).all(bindingEpoch, row.peer_id, row.public_id, requestId, requestId) as any[]
+    return { message, related: relatedRows.map(item => this.messageEntry(item)) }
+  }
+
+  private messageEntry(row: any): MessageHistoryEntry {
+    const route = row.route_json ? JSON.parse(row.route_json) : undefined
+    const source = row.source === 'legacy' && row.direction === 'outbound' && row.consumer_title ? row.consumer_title : row.source
+    return { id: row.public_id, direction: row.direction, source, peer: `peer-${createHash('sha256').update(`${row.binding_epoch}\0${row.peer_id}`).digest('hex').slice(0, 8)}`, status: row.delivery_status ?? row.status,
+      ...(row.text == null ? {} : { text: row.text }), attachments: JSON.parse(row.attachments_json), at: row.created_at,
+      ...(row.request_id == null ? {} : { requestId: row.request_id }), ...(route ? { route } : {}) }
+  }
+  private routeSnapshot(bindingEpoch: string, peerId: string, messageId: string): MessageHistoryEntry['route'] | undefined {
+    const row = this.db.prepare(`SELECT r.decision,r.strategy,r.outcome,r.interaction_id,r.request_id,
+      json_extract(t.target_json,'$.title') AS target_title FROM route_records r LEFT JOIN targets t ON t.target_id=r.target_id
+      WHERE r.binding_epoch=? AND r.peer_id=? AND r.message_id=?`).get(bindingEpoch, peerId, messageId) as any
+    return row && { decision: row.decision, strategy: row.strategy, outcome: row.outcome,
+      ...((row.target_title ?? (row.decision === 'default' ? 'ClawBot' : undefined)) == null ? {} : { capability: row.target_title ?? 'ClawBot' }),
+      ...(row.interaction_id == null ? {} : { conversationId: row.interaction_id }), ...(row.request_id == null ? {} : { requestId: row.request_id }) }
+  }
+  private snapshotMessageRoute(bindingEpoch: string, peerId: string, messageId: string): void {
+    const route = this.routeSnapshot(bindingEpoch, peerId, messageId)
+    if (!route) return
+    const publicId = scopedMessageId(bindingEpoch, peerId, 'inbound', messageId)
+    this.db.prepare(`UPDATE message_ledger SET route_json=?,request_id=? WHERE binding_epoch=? AND peer_id=? AND direction='inbound' AND public_id=?`)
+      .run(json(route), route.requestId ?? null, bindingEpoch, peerId, publicId)
+  }
+  private encodeMessageCursor(at: number, id: string): string { return Buffer.from(json({ at, id })).toString('base64url') }
+  private decodeMessageCursor(value: string): { at: number; id: string } | undefined {
+    try { const v = JSON.parse(Buffer.from(value, 'base64url').toString()) as any; return Number.isFinite(v.at) && typeof v.id === 'string' ? v : undefined } catch { return undefined }
+  }
+  private backfillMessageLedger(): void {
+    // Keep all captured history. Legacy route previews and receipts contain no bodies; never invent text.
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO message_ledger
+      (ledger_id,original_id,public_id,binding_epoch,peer_id,direction,source,status,text,attachments_json,request_id,created_at,route_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    const routes = this.db.prepare(`SELECT r.*,json_extract(t.target_json,'$.title') AS target_title FROM route_records r
+      LEFT JOIN targets t ON t.target_id=r.target_id`).all() as any[]
+    for (const row of routes) {
+      const publicId = scopedMessageId(row.binding_epoch, row.peer_id, 'inbound', row.message_id)
+      const route = { decision: row.decision, strategy: row.strategy, outcome: row.outcome,
+        capability: row.target_title ?? (row.decision === 'default' ? 'ClawBot' : undefined),
+        ...(row.interaction_id == null ? {} : { conversationId: row.interaction_id }), ...(row.request_id == null ? {} : { requestId: row.request_id }) }
+      insert.run(`legacy_${publicId}`, row.message_id, publicId, row.binding_epoch, row.peer_id, 'inbound', 'legacy',
+        ['queued', 'selected', 'rejected'].includes(row.outcome) ? row.outcome : 'received',
+        safeMessageText(row.user_text, 6000) ?? null, '[]', row.request_id, row.created_at, json(route))
+    }
+    const inbox = this.db.prepare(`SELECT i.*,json_extract(t.target_json,'$.title') AS target_title FROM inbound_inbox i
+      LEFT JOIN targets t ON t.target_id=i.target_id WHERE NOT EXISTS
+      (SELECT 1 FROM route_records r WHERE r.binding_epoch=i.binding_epoch AND r.peer_id=i.peer_id AND r.message_id=i.message_id)`).all() as any[]
+    for (const row of inbox) {
+      const publicId = scopedMessageId(row.binding_epoch, row.peer_id, 'inbound', row.message_id)
+      const route = { decision: 'delivered', strategy: 'legacy', outcome: row.status,
+        ...(row.target_title == null ? {} : { capability: row.target_title }),
+        ...(row.interaction_id == null ? {} : { conversationId: row.interaction_id }), requestId: row.request_id }
+      insert.run(`legacy_${publicId}`, row.message_id, publicId, row.binding_epoch, row.peer_id, 'inbound', 'legacy',
+        row.status, null, '[]', row.request_id, row.created_at, json(route))
+    }
+    const deliveries = this.db.prepare(`SELECT d.*,json_extract(c.spec_json,'$.title') AS consumer_title FROM outbound_deliveries d
+      LEFT JOIN consumers c ON c.consumer_id=CASE WHEN d.consumer_id LIKE 'reply:%' THEN substr(d.consumer_id,7) ELSE d.consumer_id END`).all() as any[]
+    for (const row of deliveries) {
+      const publicId = scopedMessageId(row.binding_epoch, row.peer_id, 'outbound', row.delivery_id)
+      const source = safeMessageText(row.consumer_title, 80)
+        ?? (row.consumer_id === 'dsh-weixin/web' ? 'DSH Web 推送'
+          : row.consumer_id === 'dsh-weixin/inbound' ? '微信通道' : 'legacy')
+      insert.run(`legacy_${publicId}`, row.delivery_id, publicId, row.binding_epoch, row.peer_id, 'outbound', source,
+        row.status, null, '[]', null, row.created_at, null)
+    }
+  }
+
+  private pruneRoutes(): void {
+    this.db.prepare('DELETE FROM route_records WHERE created_at < ?').run(now() - 30 * 24 * 60 * 60_000)
+    this.db.prepare(`DELETE FROM route_records WHERE rowid IN (SELECT rowid FROM route_records ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 2000)`).run()
+    this.db.prepare('DELETE FROM routing_clarifications WHERE expires_at<=?').run(now())
+  }
+
+  readRoutingClarification(bindingEpoch: string, peerId: string): unknown {
+    const row = this.db.prepare(`SELECT payload_json FROM routing_clarifications WHERE binding_epoch=? AND peer_id=? AND expires_at>?`)
+      .get(bindingEpoch, peerId, now()) as { payload_json: string } | undefined
+    if (!row) {
+      this.clearRoutingClarification(bindingEpoch, peerId)
+      return undefined
+    }
+    return JSON.parse(row.payload_json) as unknown
+  }
+
+  writeRoutingClarification(bindingEpoch: string, peerId: string, payload: { text: string; choices: unknown[] }, expiresAt: number): void {
+    this.db.prepare('DELETE FROM routing_clarifications WHERE expires_at<=?').run(now())
+    this.db.prepare(`INSERT INTO routing_clarifications VALUES (?,?,?,?) ON CONFLICT(binding_epoch,peer_id)
+      DO UPDATE SET payload_json=excluded.payload_json,expires_at=excluded.expires_at`)
+      .run(bindingEpoch, peerId, json({ ...payload, text: safeRouteText(payload.text, 4000) }), expiresAt)
+  }
+
+  clearRoutingClarification(bindingEpoch: string, peerId: string): void {
+    this.db.prepare('DELETE FROM routing_clarifications WHERE binding_epoch=? AND peer_id=?').run(bindingEpoch, peerId)
   }
 
   putConsumer(spec: ConsumerSpec): void {
@@ -282,7 +545,7 @@ export class SqliteChannelStore {
     return rows.map(row => ({ consumerId: row.consumer_id, ...(row.target_id === '' ? {} : { targetId: row.target_id }), bindingEpoch: row.binding_epoch, permission: row.permission, grantedAt: row.granted_at }))
   }
 
-  claimInbound(input: InboundClaim): boolean {
+  claimInbound(input: InboundClaim, onClaim?: () => void): boolean {
     return this.transaction(() => {
       const timestamp = now()
       if (input.waitId && !this.db.prepare(`SELECT 1 FROM reply_waits WHERE wait_id=? AND binding_epoch=? AND peer_id=? AND status='waiting' AND expires_at>?`)
@@ -299,6 +562,7 @@ export class SqliteChannelStore {
           return false
         }
       }
+      onClaim?.()
       return true
     })
   }
@@ -309,7 +573,8 @@ export class SqliteChannelStore {
 
   /** Store receipt, consume an optional reply wait, and enqueue work in one transaction. */
   enqueueInbound(input: InboundClaim & { targetId: string; interactionId: string; destinationRef?: string; title?: string;
-    accessVersion?: string; receivePermission?: ReceivePermission; payload: unknown; receivedAt?: number }): { accepted: boolean; duplicate: boolean } {
+    accessVersion?: string; receivePermission?: ReceivePermission; payload: unknown; receivedAt?: number;
+    routeTrace?: Pick<RouteInput, 'userText' | 'decision' | 'strategy' | 'outcome'>; linkClawbot?: boolean }): { accepted: boolean; duplicate: boolean } {
     return this.transaction(() => {
       const timestamp = input.receivedAt ?? now()
       if (this.db.prepare('SELECT 1 FROM inbound_receipts WHERE binding_epoch=? AND peer_id=? AND message_id=?')
@@ -340,6 +605,18 @@ export class SqliteChannelStore {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(input.requestId, input.bindingEpoch, input.peerId, input.targetId, input.interactionId, input.messageId, input.requestId,
           input.accessVersion ?? null, input.receivePermission ?? null, json(input.payload), timestamp, timestamp)
+      if (input.routeTrace) {
+        this.putRoute({ bindingEpoch: input.bindingEpoch, peerId: input.peerId, messageId: input.messageId,
+          requestId: input.requestId, targetId: input.targetId, interactionId: input.interactionId, accessVersion: input.accessVersion,
+          ...input.routeTrace })
+        if (input.routeTrace.decision === 'confirm' || input.routeTrace.decision === 'invoke') {
+          this.clearRoutingClarification(input.bindingEpoch, input.peerId)
+        }
+      }
+      if (input.linkClawbot) {
+        this.linkClawbotRoute(input.bindingEpoch, input.peerId, input.messageId, input.requestId, input.interactionId, 'queued')
+        this.clearRoutingClarification(input.bindingEpoch, input.peerId)
+      }
       return { accepted: true, duplicate: false }
     })
   }
@@ -537,7 +814,7 @@ export class SqliteChannelStore {
     const count = Math.max(1, Math.min(500, Math.trunc(limit)))
     return (this.db.prepare(`SELECT interaction_id,target_id,title,state_ref FROM interactions
       WHERE binding_epoch=? AND peer_id=? AND status='active' ORDER BY updated_at DESC,created_at DESC LIMIT ?`)
-      .all(bindingEpoch, peerId, count) as any[]).map(row => ({ interactionId: row.interaction_id, targetId: row.target_id,
+      .all(bindingEpoch, peerId, count).reverse() as any[]).map(row => ({ interactionId: row.interaction_id, targetId: row.target_id,
         ...(row.title == null ? {} : { title: row.title }), ...(row.state_ref == null ? {} : { stateRef: row.state_ref }) }))
   }
   createReplyWait(input: ReplyWaitInput): ReplyWaitReceipt {

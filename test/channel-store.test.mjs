@@ -98,3 +98,70 @@ test('inbound dedupe and reply wait claim are atomic; outbound idempotency detec
     assert.equal(recovered.acceptedParts, 1)
   } finally { store.close() }
 })
+
+test('routing traces are scoped, idempotent, and receive accepted inbox/reply metadata', async () => {
+  const store = await SqliteChannelStore.open(':memory:')
+  try {
+    const key = { bindingEpoch: 'epoch-a', peerId: 'owner', messageId: 'm1' }
+    store.putRoute({ ...key, requestId: 'r1', userText: 'make a report', decision: 'default', strategy: 'exact', outcome: 'selected', accessVersion: 'v1' })
+    store.putRoute({ ...key, userText: 'changed text', decision: 'invoke', strategy: 'model', outcome: 'changed' })
+    store.noteRouteReply('epoch-a', 'owner', 'r1', 'done', false)
+    store.noteRouteReply('epoch-a', 'owner', 'r1', 'duplicate', true)
+    let rows = store.listRoutes('epoch-a', 'owner')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].userText, 'make a report')
+    assert.equal(rows[0].replyText, 'done')
+    assert.equal(rows[0].hasFile, true)
+    assert.equal(rows[0].accessVersion, 'v1')
+    assert.equal(store.listRoutes('epoch-b', 'owner').length, 0)
+
+    store.enqueueInbound({ bindingEpoch: 'epoch-a', peerId: 'owner', messageId: 'm2', requestId: 'r2',
+      targetId: target.targetId, interactionId: 'i2', accessVersion: 'v2', payload: {},
+      routeTrace: { userText: 'build weekly report', decision: 'invoke', strategy: 'model', outcome: 'accepted' } })
+    rows = store.listRoutes('epoch-a', 'owner')
+    assert.equal(rows[1].requestId, 'r2')
+    assert.equal(rows[1].outcome, 'accepted')
+
+    store.putRoute({ bindingEpoch: 'epoch-a', peerId: 'owner', messageId: 'm3', userText: 'continue', decision: 'default', strategy: 'exact', outcome: 'selected' })
+    store.linkClawbotRoute('epoch-a', 'owner', 'm3', 'r3', 'i3', 'queued')
+    assert.equal(store.listRoutes('epoch-a', 'owner')[2].interactionId, 'i3')
+    assert.equal(store.listRoutes('epoch-a', 'owner')[2].outcome, 'queued')
+
+    store.writeRoutingClarification('epoch-a', 'owner', { text: 'Which one?', choices: [] }, Date.now() + 10_000)
+    assert.deepEqual(store.readRoutingClarification('epoch-a', 'owner'), { text: 'Which one?', choices: [] })
+    store.clearRoutingClarification('epoch-a', 'owner')
+    assert.equal(store.readRoutingClarification('epoch-a', 'owner'), undefined)
+  } finally { store.close() }
+})
+
+test('message history is scoped, paginated and linked to the exact routed reply', async () => {
+  const store = await SqliteChannelStore.open(':memory:')
+  try {
+    store.putTarget(target)
+    const input = { bindingEpoch: 'binding-a', peerId: 'owner-private-id', id: 'transport-1',
+      direction: 'inbound', source: 'Owner', status: 'received', createdAt: Date.now() }
+    store.recordMessage({ ...input, text: '/approve 0123456789abcdef' })
+    store.recordMessage({ ...input, peerId: 'other-private-id', text: 'Different chat' })
+    store.recordMessage({ ...input, bindingEpoch: 'binding-b', text: 'Different binding' })
+    store.putRoute({ bindingEpoch: input.bindingEpoch, peerId: input.peerId, messageId: input.id, requestId: 'request-1',
+      targetId: target.targetId, interactionId: 'conversation-1', userText: '', decision: 'continue', strategy: 'model', outcome: 'queued' })
+    store.recordMessage({ ...input, id: 'outbound-1', direction: 'outbound', source: 'Reports',
+      requestId: 'request-1', status: 'queued', attachments: ['report.md'] })
+    store.updateMessageStatus(input.bindingEpoch, 'outbound-1', 'accepted')
+
+    const first = store.listMessages(input.bindingEpoch, { limit: 2 })
+    assert.ok(first.nextCursor)
+    const second = store.listMessages(input.bindingEpoch, { before: first.nextCursor })
+    const rows = [...first.items, ...second.items]
+    assert.equal(new Set(rows.map(item => item.id)).size, 3)
+    assert.equal(new Set(rows.map(item => item.peer)).size, 2)
+    const routed = rows.find(item => item.route?.decision === 'continue')
+    assert.ok(routed)
+    assert.equal(routed.route.capability, 'Weekly report')
+    assert.ok(!routed.text.includes('0123456789abcdef'))
+    assert.ok(rows.every(item => !item.peer.includes('private-id')))
+    assert.equal(store.messageDetails('binding-b', routed.id), undefined)
+    const reply = store.messageDetails('binding-a', routed.id)?.related[0]
+    assert.deepEqual([reply.source, reply.status, reply.attachments[0]], ['Reports', 'accepted', 'report.md'])
+  } finally { store.close() }
+})

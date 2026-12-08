@@ -31,6 +31,12 @@ export interface ConsumerRegistration {
   description?: string
 }
 
+export interface AuthorizedCapability {
+  plugin: string
+  capability: string
+  description: string
+}
+
 export interface CapabilityRegistration {
   capabilityId: string
   title: string
@@ -53,7 +59,7 @@ export interface ConsumerHandle {
   registerCapability(spec: CapabilityRegistration): { targetId: string; inbox: ConversationInbox }
   requestAccess(spec: ChannelAccessRequest): { requestId: string }
   getAccess(): ChannelAccessView['requests']
-  sendToOwner(message: DeliveryContent & { idempotencyKey: string }): DeliveryReceipt
+  sendToOwner(message: DeliveryContent & { idempotencyKey: string; retryIfUnsent?: boolean; targetId?: string }): DeliveryReceipt
   getDelivery(deliveryId: string): DeliveryReceipt | undefined
 }
 
@@ -65,6 +71,10 @@ export interface WeixinChannel {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     weixinChannel: WeixinChannel
+  }
+  interface Events {
+    /** Whether an authorized business integration forwards native Schedule results for this binding. @mode bail */
+    'weixin/schedule-result-forwarding'(): true | undefined
   }
 }
 
@@ -197,12 +207,21 @@ export class ChannelRuntime {
       },
       sendToOwner: message => {
         const binding = this.requireBinding()
+        const route = message.targetId ? this.targets.get(message.targetId) : undefined
+        if (message.targetId && route?.registration !== consumer) {
+          throw new ChannelError('invalid_access', '发送目标无效。')
+        }
         const permissions: ChannelPermission[] = []
         if (message.text?.trim()) permissions.push('send.text')
         if (message.file) permissions.push('send.file')
         return this.delivery.submit({
           ...this.deliveryInput(binding, consumer.id, message.idempotencyKey, message,
-            () => this.assertGrants(consumer, binding, permissions)),
+            () => {
+              if (route) this.assertRegisteredRoute(route)
+              this.assertGrants(consumer, binding, permissions, route)
+            }),
+          retryIfUnsent: message.retryIfUnsent,
+          source: consumer.title,
           signal: AbortSignal.any([binding.signal, consumer.signal]),
         })
       },
@@ -262,6 +281,7 @@ export class ChannelRuntime {
     const binding = this.requireBinding()
     const receipt = this.delivery.submit({
       ...this.deliveryInput(binding, WEB_SENDER, key, content, () => this.assertBinding(binding)),
+      source: 'DSH Web 推送',
       signal: AbortSignal.any([binding.signal, signal]),
     })
     return this.delivery.completed(receipt.deliveryId)
@@ -274,6 +294,13 @@ export class ChannelRuntime {
     } catch {
       return false
     }
+  }
+
+  authorizedCapabilities(binding: ChannelBinding): AuthorizedCapability[] {
+    return [...this.targets.values()].flatMap(route => {
+      if (!this.targetAllowed(route, binding, 'inbound.auto') && !this.targetAllowed(route, binding, 'inbound.explicit')) return []
+      return [{ plugin: route.registration.title, capability: route.target.title, description: route.target.description }]
+    })
   }
 
   targetAccessVersion(route: RegisteredTarget): string {
@@ -289,7 +316,7 @@ export class ChannelRuntime {
   }
 
   reply(route: RegisteredTarget, binding: ChannelBinding, permission: ChannelPermission,
-    contextToken: string | undefined, key: string, content: DeliveryContent, validateClaim?: () => void): DeliveryReceipt {
+    contextToken: string | undefined, key: string, content: DeliveryContent, validateClaim?: () => void, requestId?: string): DeliveryReceipt {
     if ((content.text && !route.target.repliesWith.includes('text')) || (content.file && !route.target.repliesWith.includes('file'))) {
       throw new ChannelError('permission_denied', '该能力未获准回传这种消息。')
     }
@@ -298,14 +325,16 @@ export class ChannelRuntime {
         validateClaim?.()
         this.assertGrants(route.registration, binding, [permission, 'interaction.reply'], route)
       }),
+      source: route.registration.title, requestId,
       signal: AbortSignal.any([binding.signal, route.registration.signal]),
       destination: contextToken === undefined ? binding.destination : async () => ({ to: binding.auth.ownerId, contextToken }),
     })
   }
 
-  notify(binding: ChannelBinding, contextToken: string, key: string, text: string): void {
+  notify(binding: ChannelBinding, contextToken: string, key: string, text: string, requestId?: string): void {
     this.delivery.submit({
       ...this.deliveryInput(binding, 'dsh-weixin/inbound', key, { text }, () => this.assertBinding(binding)),
+      source: '微信通道', requestId,
       destination: async () => ({ to: binding.auth.ownerId, contextToken }),
     })
   }
@@ -360,7 +389,7 @@ export class ChannelRuntime {
     this.assertCurrent(consumer)
     const binding = this.requireBinding()
     const route = access.targetId ? this.targets.get(access.targetId) : undefined
-    const applicable = route ? TARGET_PERMISSIONS : SEND_PERMISSIONS
+    const applicable = route ? new Set([...TARGET_PERMISSIONS, ...SEND_PERMISSIONS]) : SEND_PERMISSIONS
     const permissions = [...new Set(access.permissions)].sort()
     if ((access.targetId && route?.registration !== consumer)
       || permissions.length === 0 || permissions.some(permission => !applicable.has(permission))) {

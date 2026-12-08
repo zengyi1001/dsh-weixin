@@ -1,10 +1,10 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { link, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 export const name = 'dsh-weekly-report-example'
-export const inject = ['weixinChannel']
-
 const artifactDirectory = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'weekly-report-demo')
 const reportData = {
   本周: {
@@ -56,6 +56,121 @@ function safeFilePart(value) {
   return value.replace(/[^a-zA-Z0-9_-]/gu, '_').slice(0, 80) || 'request'
 }
 
+const reportFileName = id => `weekly-report-${id}.md`
+const MAX_REPORT_BYTES = 64 * 1024
+const REPORT_FILE = /^weekly-report-([a-zA-Z0-9_-]{1,80})\.md$/u
+const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,80}$/u.test(value)
+const validPeriod = value => value === '本周' || value === '上周'
+function reportIdFromRpc(rpcId) {
+  const hex = createHash('sha256').update(`weekly-report:${rpcId}`).digest('hex').slice(0, 32).split('')
+  hex[12] = '5'
+  hex[16] = (parseInt(hex[16], 16) & 0x3 | 0x8).toString(16)
+  return `${hex.slice(0, 8).join('')}-${hex.slice(8, 12).join('')}-${hex.slice(12, 16).join('')}-${hex.slice(16, 20).join('')}-${hex.slice(20).join('')}`
+}
+
+function metadata(id, markdown, createdAt) {
+  const match = /^- 报告周期：(本周|上周)(?:（演示）)?$/mu.exec(markdown)
+  if (!match) return null
+  return { id, period: match[1], createdAt, fileName: reportFileName(id) }
+}
+
+async function readReport(id) {
+  if (!validId(id)) return null
+  let file
+  try {
+    // The validated ID names one regular file inside the managed directory.
+    file = await open(join(artifactDirectory, reportFileName(id)), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const info = await file.stat()
+    if (!info.isFile() || info.size > MAX_REPORT_BYTES) return null
+    const buffer = Buffer.alloc(info.size + 1)
+    const { bytesRead } = await file.read(buffer)
+    if (bytesRead !== info.size) return null
+    const markdown = buffer.toString('utf8', 0, bytesRead)
+    const report = metadata(id, markdown, info.mtimeMs)
+    return report ? { report, markdown } : null
+  } catch (error) {
+    if (['ENOENT', 'ELOOP'].includes(error?.code)) return null
+    throw error
+  } finally {
+    await file?.close()
+  }
+}
+
+async function listReports() {
+  await mkdir(artifactDirectory, { recursive: true })
+  const names = await readdir(artifactDirectory)
+  const reports = []
+  for (const name of names) {
+    const match = REPORT_FILE.exec(name)
+    if (!match) continue
+    const result = await readReport(match[1])
+    if (result) reports.push(result.report)
+  }
+  reports.sort((a, b) => b.createdAt - a.createdAt || a.fileName.localeCompare(b.fileName))
+  return { reports: reports.slice(0, 100) }
+}
+
+async function createReport(period, id, requestId = id) {
+  const markdown = reportMarkdown(period, requestId)
+  await mkdir(artifactDirectory, { recursive: true, mode: 0o700 })
+  const path = join(artifactDirectory, reportFileName(id))
+  const temporary = join(artifactDirectory, `.weekly-report-${randomUUID()}.tmp`)
+  try {
+    await writeFile(temporary, markdown, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    await link(temporary, path)
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error
+  } finally {
+    await rm(temporary, { force: true })
+  }
+  const result = await readReport(id)
+  if (result?.markdown !== markdown) throw new Error('Weekly report storage conflict')
+  return result
+}
+
+function registerWebRpc(ctx) {
+  ctx.inject(['connection'], scope => {
+    for (const action of ['list', 'create', 'read']) {
+      const method = `dsh-weekly-report-example/${action}`
+      scope.connection.fetch.register({
+        path: `/api/${method}`,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async request => {
+          const headers = { 'Cache-Control': 'no-store' }
+          let incoming
+          try { incoming = await request.json() } catch { return new Response(null, { status: 400, headers }) }
+          if (incoming?.type !== 'client-request' || typeof incoming.rpcId !== 'string' || !incoming.rpcId || incoming.rpcId.length > 128 || incoming.method !== method)
+            return new Response(null, { status: 400, headers })
+          let value
+          try {
+            if (action === 'list') {
+              if (!incoming.payload || typeof incoming.payload !== 'object' || Array.isArray(incoming.payload) || Object.keys(incoming.payload).length)
+                throw new TypeError('Invalid payload')
+              value = await listReports()
+            } else if (action === 'create') {
+              const period = incoming.payload?.period
+              if (!incoming.payload || typeof incoming.payload !== 'object' || Array.isArray(incoming.payload) || !validPeriod(period))
+                throw new TypeError('Invalid payload')
+              value = await createReport(period, reportIdFromRpc(incoming.rpcId))
+            } else {
+              const id = incoming.payload?.id
+              if (!incoming.payload || typeof incoming.payload !== 'object' || Array.isArray(incoming.payload) || !validId(id))
+                throw new TypeError('Invalid payload')
+              value = await readReport(id)
+              if (!value) return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result: { ok: false, error: { code: 'dsh-weekly-report-example/not-found', message: '未找到这份周报。', details: {} } } }, { headers })
+            }
+            return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result: { ok: true, value } }, { headers })
+          } catch (error) {
+            const invalid = error instanceof TypeError
+            return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result: { ok: false, error: { code: invalid ? 'dsh-weekly-report-example/invalid-request' : 'dsh-weekly-report-example/operation-failed', message: invalid ? '请求参数无效。' : '周报操作失败，请重试。', details: {} } } }, { headers })
+          }
+        },
+      })
+    }
+  })
+}
+
 async function handleClaim(claim) {
   if (claim.stateRef !== 'weekly-report:choose-week') {
     await claim.requestReply({
@@ -69,7 +184,6 @@ async function handleClaim(claim) {
   }
 
   const week = claim.text.trim()
-  const report = reportData[week]
   if (!Object.hasOwn(reportData, week)) {
     await claim.requestReply({
       taskLabel: '选择周报周期',
@@ -81,23 +195,24 @@ async function handleClaim(claim) {
     return
   }
 
-  const markdown = reportMarkdown(week, claim.requestId)
-  const fileName = `weekly-report-${safeFilePart(claim.requestId)}.md`
-  await mkdir(artifactDirectory, { recursive: true })
-  const filePath = join(artifactDirectory, fileName)
-  // The request ID determines both the file and its contents, so reclaiming a
-  // message after a restart recreates the same artifact.
-  await writeFile(filePath, markdown, 'utf8')
+  const { report, markdown } = await createReport(week, safeFilePart(claim.requestId), claim.requestId)
   await claim.reply({
     text: `已生成${week}周报，数据为演示示例。`,
-    file: { name: fileName, bytes: Buffer.from(markdown, 'utf8') },
+    file: { name: report.fileName, bytes: Buffer.from(markdown, 'utf8') },
     idempotencyKey: `weekly-report:${claim.requestId}:report:${week}`,
   })
 }
 
 export function apply(ctx) {
   const logger = ctx.logger('dsh-weekly-report-example')
-  const consumer = ctx.weixinChannel.registerConsumer({
+  registerWebRpc(ctx)
+  // The Weixin capability is optional: this plugin's Web API works even in a
+  // profile that does not install or enable the Weixin channel plugin.
+  ctx.inject(['weixinChannel'], scope => registerWeixin(ctx, scope.weixinChannel, logger))
+}
+
+function registerWeixin(ctx, weixinChannel, logger) {
+  const consumer = weixinChannel.registerConsumer({
     title: '每周业务报告示例',
     version: '1.0.0',
     description: '通过微信收件箱询问周期，并生成带虚构数据标记的 Markdown 周报。',

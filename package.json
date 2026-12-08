@@ -45,6 +45,7 @@
     "README.md",
     "README.zh_CN.md",
     "docs/partner-review.md",
+    "docs/weixin-channel-integration.md",
     "locale/*.json"
   ],
   "peerDependencies": {

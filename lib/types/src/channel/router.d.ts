@@ -18,10 +18,31 @@ export interface RoutingWait {
     question: string;
     expectedAnswers?: string[];
 }
+export interface RoutingHistoryEntry {
+    text: string;
+    reply?: string;
+    hasFile?: true;
+    interactionId?: string;
+    targetId?: string;
+}
+export interface RoutingClarification {
+    text: string;
+    question: string;
+    options: {
+        id: string;
+        label: string;
+        targetId: string;
+        interactionId?: string;
+        waitId?: string;
+    }[];
+}
 export interface RoutingInput {
+    media?: boolean;
+    clarification?: RoutingClarification;
     text: string;
     targets: RoutingTarget[];
     waits: RoutingWait[];
+    recent?: RoutingHistoryEntry[];
     conversations?: {
         interactionId: string;
         targetId: string;
@@ -42,8 +63,6 @@ declare module '@deepseek-ai/cordis' {
         weixinChannelRouter: WeixinChannelRouter;
     }
 }
-export declare function exactRoute({ text, targets, waits }: RoutingInput): {
-    decision: RouteDecision;
-    requireAuto: boolean;
-} | undefined;
+/** The explicit grant only admits requests that name the capability. It does not select a route. */
+export declare function namesExplicitCapability(text: string, target: RoutingTarget): boolean;
 export declare function validateRoute(value: unknown, input: RoutingInput): RouteDecision | undefined;

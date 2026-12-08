@@ -3,6 +3,8 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { Auth } from './ilink.js';
 export declare const MAX_PROMPT_LENGTH = 8000;
 export declare const DEFAULT_ROLE_ID = "default";
+export declare const ROLE_TOOL_IDS: readonly ["weather", "web-search"];
+export type RoleToolId = typeof ROLE_TOOL_IDS[number];
 export interface WeixinSettings {
     readonly prompt: string;
     readonly model: Readonly<ModelSelection> | null;
@@ -10,6 +12,7 @@ export interface WeixinSettings {
 export interface WeixinRole extends WeixinSettings {
     readonly id: string;
     readonly name: string;
+    readonly tools?: readonly RoleToolId[];
 }
 interface ModelOption {
     provider: string;

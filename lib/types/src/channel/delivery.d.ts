@@ -20,6 +20,8 @@ interface DeliveryInput {
     peerId: string;
     key: string;
     content: DeliveryContent;
+    source?: string;
+    requestId?: string;
     retryIfUnsent?: boolean;
     signal: AbortSignal;
     authorize(): void;

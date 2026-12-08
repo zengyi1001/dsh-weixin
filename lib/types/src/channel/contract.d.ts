@@ -34,6 +34,13 @@ export type RouteDecision = {
     kind: 'clarify';
     candidateIds: string[];
 } | {
+    kind: 'confirm';
+    optionId: string;
+} | {
+    kind: 'repeatClarification';
+} | {
+    kind: 'catalog';
+} | {
     kind: 'default';
 };
 export interface AttachmentRef {
@@ -50,6 +57,8 @@ export interface DispatchRequest {
     text: string;
     attachments: AttachmentRef[];
     stateRef?: string;
+    /** Server-selected wait consumed atomically when this inbox request was accepted. */
+    waitId?: string;
 }
 export interface InteractionReply {
     text?: string;
@@ -72,6 +81,10 @@ export interface InboxClaim {
     requestId: string;
     text: string;
     stateRef?: string;
+    /** Present only on a response accepted against this exact pending prompt. */
+    waitId?: string;
+    /** Revalidate the active lease and channel grants immediately before a business write. */
+    assertCurrent(): void;
     reply(message: InteractionReply & {
         idempotencyKey: string;
     }): Promise<DeliveryReceipt>;
