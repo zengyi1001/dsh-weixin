@@ -1,0 +1,6 @@
+- id: schedule
+  name: '@deepseek-ai/dsh-schedule'
+  disabled: true
+- insert:
+    - id: schedule-weixin-integrated
+      name: dsh-schedule-weixin
