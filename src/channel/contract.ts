@@ -25,9 +25,11 @@ export type RouteDecision =
   | { kind: 'invoke'; targetId: string }
   | { kind: 'continue'; interactionId: string; waitId?: string }
   | { kind: 'clarify'; candidateIds: string[] }
+  | { kind: 'clarifyNewRequest'; candidateIds: string[] }
   | { kind: 'confirm'; optionId: string }
   | { kind: 'repeatClarification' }
   | { kind: 'catalog' }
+  | { kind: 'unmatchedBusiness' }
   | { kind: 'default' }
 
 export interface AttachmentRef {
@@ -67,6 +69,8 @@ export interface InboxClaim {
   claimToken: string
   conversationId: string
   requestId: string
+  /** Trusted Weixin owner id resolved from the stored inbox record and live binding. */
+  weixinUserId: string
   text: string
   stateRef?: string
   /** Present only on a response accepted against this exact pending prompt. */

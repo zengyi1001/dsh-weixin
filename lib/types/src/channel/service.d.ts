@@ -1,10 +1,12 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { Auth } from '../ilink.js';
 import type { AttachmentTarget } from '../media.js';
 import type { ChannelPermission, ContentKind, ConversationInbox, DeliveryReceipt, DispatchRequest, InteractionContext, RouteTarget } from './contract.js';
 import { DeliveryQueue, type DeliveryContent } from './delivery.js';
-import { SqliteChannelStore } from './store.js';
-import type { ChannelAccessView } from './access-view.js';
+import { SqliteChannelStore, type ExclusiveAccess, type ReceivePermission } from './store.js';
+import type { ChannelAccessView, ChannelModeUpdate } from './access-view.js';
+import { ChannelAgentTools } from './agent-tools.js';
 import { InboxRuntime } from './inbox.js';
 export interface ChannelBinding {
     auth: Auth & {
@@ -48,10 +50,15 @@ export interface ConsumerHandle {
         requestId: string;
     };
     getAccess(): ChannelAccessView['requests'];
+    registerAgentTools(definitions: readonly ToolDefinition[]): () => void;
+    getAgentToolAccess(): string | undefined;
+    getPushAccess(weixinUserId?: string): string | undefined;
     sendToOwner(message: DeliveryContent & {
         idempotencyKey: string;
         retryIfUnsent?: boolean;
         targetId?: string;
+        weixinUserId?: string;
+        conversationId?: string;
     }): DeliveryReceipt;
     getDelivery(deliveryId: string): DeliveryReceipt | undefined;
 }
@@ -81,6 +88,7 @@ interface Registration {
     version: string;
     signal: AbortSignal;
 }
+export declare function accountInboxConversationId(binding: ChannelBinding, targetId: string, grantId: string): string;
 export declare class WeixinChannelService extends Service implements WeixinChannel {
     private readonly runtime;
     readonly apiVersion: 1;
@@ -90,20 +98,51 @@ export declare class WeixinChannelService extends Service implements WeixinChann
 export declare class ChannelRuntime {
     readonly store: SqliteChannelStore;
     readonly currentBinding: () => ChannelBinding | undefined;
+    inboxSelection?: (epoch: string) => {
+        inboxTargetId?: string;
+        inboxGrantId?: string;
+    } | undefined;
+    allBindings?: () => ChannelBinding[];
+    private targetedPushEnabled?;
+    private allowImplicitPushRecipient?;
     readonly targets: Map<string, RegisteredTarget>;
     readonly delivery: DeliveryQueue;
     readonly inbox: InboxRuntime;
+    readonly agentTools: ChannelAgentTools;
     private readonly consumers;
     private closing;
+    setTargetedPushEnabled(handler: (bindingEpoch: string, weixinUserId: string) => boolean, allowImplicitRecipient?: () => boolean): void;
+    listPlugins(): Array<{
+        id: string;
+        title: string;
+        inbound: boolean;
+        push: boolean;
+    }>;
     static open(profileDir: string, binding: () => ChannelBinding | undefined): Promise<ChannelRuntime>;
     constructor(store: SqliteChannelStore, currentBinding: () => ChannelBinding | undefined);
     close(): Promise<void>;
     register(ctx: Context, spec: ConsumerRegistration): ConsumerHandle;
+    accessViewForEpoch(bindingEpoch: string): ChannelAccessView;
+    configureModeForEpoch(bindingEpoch: string, input: ChannelModeUpdate): void;
     accessView(smartRouting: boolean, consumerId?: string): ChannelAccessView;
-    decideAccess(id: string, status: 'approved' | 'denied' | 'revoked'): void;
-    webPush(content: DeliveryContent, key: string, signal: AbortSignal): Promise<DeliveryReceipt | undefined>;
+    configureMode(input: ChannelModeUpdate): void;
+    agentToolAllowed(epoch: string, consumerId: string): boolean;
+    private pushAccess;
+    private boundInboxPushAccess;
+    exclusiveRoute(binding: ChannelBinding, ownership: ExclusiveAccess): {
+        route: RegisteredTarget;
+        permission: ReceivePermission;
+    } | undefined;
+    decideAccess(id: string, status: 'approved' | 'denied' | 'revoked', expectedExclusiveRequestId?: string | null): void;
     targetAllowed(route: RegisteredTarget, binding: ChannelBinding, permission: ChannelPermission): boolean;
     authorizedCapabilities(binding: ChannelBinding): AuthorizedCapability[];
+    listInboxTargets(): Array<{
+        id: string;
+        plugin: string;
+        title: string;
+    }>;
+    bindings(): ChannelBinding[];
+    inboxAccessVersion(route: RegisteredTarget, binding: ChannelBinding): string;
     targetAccessVersion(route: RegisteredTarget): string;
     savedTargetAllowed(saved: {
         target: RouteTarget;

@@ -53,7 +53,8 @@ export function compactRouteInput(input: RoutingInput): {
           kind: 'continue', interactionId: original(decision.interactionId),
           ...(decision.waitId === undefined ? {} : { waitId: original(decision.waitId) }),
         }
-        case 'clarify': return { ...decision, candidateIds: decision.candidateIds.map(original) }
+        case 'clarify':
+        case 'clarifyNewRequest': return { ...decision, candidateIds: decision.candidateIds.map(original) }
         default: return decision
       }
     },

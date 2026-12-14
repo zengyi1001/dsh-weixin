@@ -1,6 +1,8 @@
+import type { DatabaseSync } from 'node:sqlite';
 import type { AccessSpec, ChannelPermission, DeliveryReceipt, DeliveryStatus, ReplyWaitReceipt, RouteTarget } from './contract.js';
 import type { ConsumerSpec } from './contract.js';
-import type { MessageHistoryDetails, MessageHistoryPage, MessageRecordInput } from './message-history.js';
+import type { MessageHistoryBusiness, MessageHistoryDetails, MessageHistoryGroupsPage, MessageHistoryPage, MessageRecordInput } from './message-history.js';
+import type { ChannelModeSettings, ChannelModeUpdate } from './access-view.js';
 export type AccessRequestStatus = 'pending' | 'approved' | 'denied' | 'revoked';
 export type ReplyWaitStatus = ReplyWaitReceipt['status'];
 export type ReceivePermission = Extract<ChannelPermission, 'inbound.explicit' | 'inbound.auto'>;
@@ -19,6 +21,11 @@ export interface AccessRequestQuery {
     consumerId?: string;
     bindingEpoch?: string;
     status?: AccessRequestStatus;
+}
+export interface ExclusiveAccess {
+    request: AccessRequestRecord;
+    conversationId: string;
+    revision: string;
 }
 export interface GrantInput {
     consumerId: string;
@@ -126,6 +133,7 @@ export declare class SqliteChannelStore {
     private readonly db;
     private constructor();
     static open(path: string): Promise<SqliteChannelStore>;
+    database(): DatabaseSync;
     close(): void;
     private migrate;
     private transaction;
@@ -149,9 +157,26 @@ export declare class SqliteChannelStore {
         limit?: number;
     }): MessageHistoryPage;
     messageDetails(bindingEpoch: string, id: string): MessageHistoryDetails | undefined;
+    listMessageBusinesses(bindingEpoch: string): {
+        items: MessageHistoryBusiness[];
+    };
+    listMessageGroups(bindingEpoch: string, filter: {
+        businessId: string;
+        search?: string;
+        before?: string;
+        limit?: number;
+    }): MessageHistoryGroupsPage;
+    listGroupMessages(bindingEpoch: string, filter: {
+        businessId: string;
+        groupId: string;
+        search?: string;
+        before?: string;
+        limit?: number;
+    }): MessageHistoryPage;
     private messageEntry;
     private routeSnapshot;
     private snapshotMessageRoute;
+    private backfillBusinessSnapshots;
     private encodeMessageCursor;
     private decodeMessageCursor;
     private backfillMessageLedger;
@@ -174,11 +199,22 @@ export declare class SqliteChannelStore {
         accessVersion: string;
     } | undefined;
     createAccessRequest(input: AccessRequestInput): AccessRequestRecord;
-    private getAccessRequest;
+    getAccessRequest(requestId: string): AccessRequestRecord | undefined;
+    exclusiveAccess(bindingEpoch: string): ExclusiveAccess | undefined;
+    modeSettings(bindingEpoch: string): ChannelModeSettings & {
+        modeRevision: number;
+    };
+    configureMode(bindingEpoch: string, update: ChannelModeUpdate, owner?: ExclusiveAccess): boolean;
+    private retireBusinessAccess;
     decideAccessRequest(input: {
         requestId: string;
         status: Exclude<AccessRequestStatus, 'pending'>;
         decidedAt?: number;
+        exclusive?: {
+            expectedRequestId: string | null;
+            conversationId: string;
+            revision: string;
+        };
     }): AccessRequestRecord | undefined;
     revokeRequest(requestId: string, revokedAt?: number): boolean;
     listAccessRequests(query?: AccessRequestQuery): AccessRequestRecord[];

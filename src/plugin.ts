@@ -1,28 +1,32 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ClientRequest, ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection'
-import type { CredentialKey } from '@deepseek-ai/dsh-credentials'
-import { createHash, randomUUID } from 'node:crypto'
-import { createInterface } from 'node:readline/promises'
-import QRCode from 'qrcode'
-import { channelWorkspace, ownerDestination, restrictWeixinAgent, runChats, type ChatOptions } from './chat.js'
-import { bind, ExpiredCredentialError, sendText, type Auth } from './ilink.js'
-import { sendAttachment } from './media.js'
-import { polishPrompt } from './prompt-polish.js'
-import { DEFAULT_ROLE_ID, parsePolishInput, readRoleSelection, SettingsError, WeixinSettingsStore, writeRoleSelection, type SettingsPage, type WeixinRole } from './settings.js'
-import { mimeForName, resolveWorkspace } from './tools.js'
-import { recordDirectSend, type MessageHistoryDetails, type MessageHistoryPage } from './channel/message-history.js'
-import { ChannelError, deliveryFileNameValid } from './channel/delivery.js'
+import { randomUUID } from 'node:crypto'
+import { AccountConfigStore } from './accounts/store.js'
+import { listSelectableSessions, WeixinSessionRouter } from './accounts/session-router.js'
+import { WeixinAccountManager } from './accounts/manager.js'
+import {
+  normalizeAccountRouting,
+  type AccountsOverview,
+  type BindSessionView,
+  type DshSessionOption,
+  type WeixinAccountConfigUpdate,
+} from './accounts/types.js'
+import { channelWorkspace, restrictWeixinAgent } from './chat.js'
+import { DEFAULT_ROLE_ID } from './settings.js'
+import type { MessageHistoryBusiness, MessageHistoryDetails, MessageHistoryGroupsPage, MessageHistoryPage } from './channel/message-history.js'
+import { ChannelError } from './channel/delivery.js'
 import { ChannelInbound } from './channel/inbound.js'
 import { ChannelRuntime, WeixinChannelService, type ChannelBinding } from './channel/service.js'
-import { createChannelModelRouter } from './channel/model-router.js'
 import { clawbotCapability } from './clawbot-capability.js'
-import type { ChannelAccessView } from './channel/access-view.js'
+import type { ChannelAccessView, ChannelModeUpdate } from './channel/access-view.js'
 
-const AUTH_KEY = 'dsh-weixin/ilink-bot' as CredentialKey
-const OWNER_GRANT_KEY = 'dsh-weixin/owner-grant' as CredentialKey
 const ROUTE = 'dsh-weixin/'
-const ACTIONS = ['status', 'start', 'verify', 'cancel', 'disconnect', 'push', 'owner-grant', 'settings', 'settings-save', 'role-use', 'role-polish', 'channel-access', 'channel-decide', 'message-history'] as const
-const MAX_FILE_BYTES = 16 * 1024 * 1024
+const ACTIONS = [
+  'status', 'start', 'verify', 'cancel', 'disconnect',
+  'accounts', 'account-bind-start', 'account-bind-status', 'account-bind-verify', 'account-bind-cancel',
+  'account-configure', 'account-disconnect', 'sessions',
+  'channel-access', 'channel-configure', 'message-history',
+] as const
 type Action = typeof ACTIONS[number]
 
 type BindingStatus = {
@@ -31,25 +35,19 @@ type BindingStatus = {
   botId?: string
   hasCredential?: boolean
   canPush?: boolean
-  ownerGrantAvailable?: boolean
-  ownerGranted?: boolean
-  activeRoleId?: string
   error?: string
 }
 
-interface RolesPage extends SettingsPage {
-  roles: readonly WeixinRole[]
-  activeRoleId: string | null
-}
-
-type ActionResult = BindingStatus | RolesPage | WeixinRole | ChannelAccessView | MessageHistoryPage | MessageHistoryDetails | { activeRoleId: string } | { prompt: string }
-
-interface Binding {
-  abort: AbortController
-  task?: Promise<void>
-  submitCode?: (code: string) => void
-  committing?: boolean
-}
+type ActionResult =
+  | BindingStatus
+  | AccountsOverview
+  | BindSessionView
+  | { items: DshSessionOption[] }
+  | ChannelAccessView
+  | MessageHistoryPage
+  | MessageHistoryDetails
+  | MessageHistoryGroupsPage
+  | { items: MessageHistoryBusiness[] }
 
 export interface Config {
   ownerInteractions?: boolean
@@ -57,51 +55,145 @@ export interface Config {
   ownerWorkspace?: string
 }
 
-class PushError extends Error {}
+function parseModeUpdate(value: unknown): ChannelModeUpdate {
+  const input = value as Partial<ChannelModeUpdate> | null
+  const ids = (items: unknown): items is string[] => Array.isArray(items) && items.length <= 256
+    && items.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/u.test(id))
+  if (!input || typeof input.bindingId !== 'string' || !/^[0-9a-f]{64}$/u.test(input.bindingId)
+    || typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0
+    || typeof input.pushRestricted !== 'boolean' || !ids(input.inboundPlugins) || !ids(input.pushPlugins)) {
+    throw new ChannelError('invalid_access', '插件授权设置无效。')
+  }
+  return {
+    mode: 'normal',
+    bindingId: input.bindingId,
+    expectedRevision: input.expectedRevision,
+    pushRestricted: input.pushRestricted,
+    inboundPlugins: [...new Set(input.inboundPlugins)],
+    pushPlugins: [...new Set(input.pushPlugins)],
+  }
+}
 
-export function applyWeixin(ctx: Context, config: Config = {}): void {
-  const settings = new WeixinSettingsStore(ctx)
+function parseAccountUpdate(value: unknown): { accountId: string; update: WeixinAccountConfigUpdate } {
+  const input = value as (Partial<WeixinAccountConfigUpdate> & { accountId?: unknown }) | null
+  if (!input || typeof input.accountId !== 'string' || !input.accountId.trim() || input.accountId.length > 128) {
+    throw new ChannelError('invalid_access', '微信账号标识无效。')
+  }
+  if (typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) {
+    throw new ChannelError('invalid_access', '配置版本无效，请刷新后重试。')
+  }
+  const update: WeixinAccountConfigUpdate = { expectedRevision: input.expectedRevision }
+  if (input.label !== undefined) {
+    if (typeof input.label !== 'string') throw new ChannelError('invalid_access', '备注名无效。')
+    update.label = input.label
+  }
+  if (input.enabled !== undefined) {
+    if (typeof input.enabled !== 'boolean') throw new ChannelError('invalid_access', '启用状态无效。')
+    update.enabled = input.enabled
+  }
+  if (input.routing !== undefined) {
+    update.routing = normalizeAccountRouting(input.routing)
+  }
+  if (input.inboundPlugins !== undefined) {
+    if (!Array.isArray(input.inboundPlugins) || input.inboundPlugins.length > 256
+      || !input.inboundPlugins.every(id => typeof id === 'string' && id.length > 0 && id.length <= 128)) {
+      throw new ChannelError('invalid_access', '插件工具白名单无效。')
+    }
+    update.inboundPlugins = [...new Set(input.inboundPlugins)]
+  }
+  return { accountId: input.accountId.trim(), update }
+}
+
+export function applyWeixin(ctx: Context, _config: Config = {}): void {
   const channelCwd = channelWorkspace()
   void channelCwd.catch(() => {})
   const detachRestriction = ctx.on('agent/created', async ({ agent }) => {
     const cwd = await channelCwd
-    if (agent.session.header.cwd === cwd) restrictWeixinAgent(agent)
+    if (agent.session.header.cwd === cwd) restrictWeixinAgent(agent, true)
   }, { global: true })
+
   const lifetime = new AbortController()
-  let binding: Binding | undefined
-  let account: Auth | undefined
-  let bindingEpoch: string | undefined
-  let polling: { abort: AbortController; task: Promise<void> } | undefined
-  let disconnecting: Promise<void> | undefined
-  let refreshingBinding: Promise<void> | undefined
-  let granting: Promise<void> | undefined
-  let pushing: Promise<void> | undefined
   let channel: ChannelRuntime | undefined
-  let channelInbound: ChannelInbound | undefined
-  const modelRouter = createChannelModelRouter(ctx)
-  let initializationFailed = false
-  const options: ChatOptions = {
-    ownerInteractions: config.ownerInteractions === true,
-    ownerScheduledPush: config.ownerScheduledPush === true,
-  }
-  let status: BindingStatus = { state: 'starting' }
+  let accountStore: AccountConfigStore | undefined
+  let sessionRouter: WeixinSessionRouter | undefined
+  let accountManager: WeixinAccountManager | undefined
+  let initializationError: string | undefined
   const terminal = process.env.DSH_WEIXIN_TERMINAL_BIND === '1' && process.stdin.isTTY === true
-  const init = initialize().catch(() => {
-    initializationFailed = true
-    status = { state: 'error', error: '无法初始化微信插件，请检查 DSH 凭据存储和微信工作目录配置。' }
+
+  ctx.tools.register({
+    name: 'weixin_send',
+    description: 'Send text to the Weixin user bound to this DSH session. Specify their exact weixinUserId. Requires user confirmation.',
+    parameters: {
+      type: 'object',
+      properties: { weixinUserId: { type: 'string' }, text: { type: 'string' } },
+      required: ['weixinUserId', 'text'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute(args, exec) {
+      const manager = accountManager
+      const router = sessionRouter
+      if (!manager || !router) throw new ChannelError('channel_unavailable', '微信通道暂不可用。')
+      const { weixinUserId, text } = (args as { weixinUserId?: unknown; text?: unknown } | null) ?? {}
+      const agent = exec.agent
+      if (!agent || typeof text !== 'string' || !text.trim() || Array.from(text).length > 6000) {
+        throw new ChannelError('invalid_text', '请提供有效的微信消息。')
+      }
+      if (typeof weixinUserId !== 'string' || !weixinUserId.trim() || weixinUserId.length > 256) {
+        throw new ChannelError('invalid_access', '请提供要接收消息的微信用户 ID。')
+      }
+      const source = router.currentWeixinSource(agent)
+      if (source && source.weixinUserId !== weixinUserId) {
+        throw new ChannelError('permission_denied', '发送目标必须与当前微信消息的来源用户一致。')
+      }
+      const recipient = manager.pushRecipient(weixinUserId, source?.bindingEpoch, agent.id)
+      if (!recipient) throw new ChannelError('permission_denied', '当前 DSH 会话未绑定该微信用户，或该微信用户暂不可接收通知。')
+      const signal = AbortSignal.any([exec.signal, lifetime.signal])
+      const approval = await ctx.approval.request({
+        agent,
+        callId: exec.callId,
+        toolName: exec.name,
+        reason: `发送给「${recipient.label}」（${weixinUserId}）\n\n${text}`,
+        signal,
+      })
+      signal.throwIfAborted()
+      if (approval !== 'allowed-once') throw new ChannelError('permission_denied', '本次微信发送未获批准。')
+      if (router.currentWeixinSource(agent)?.messageId !== source?.messageId) {
+        throw new ChannelError('permission_denied', '微信消息来源已变化，请重新发起发送。')
+      }
+      const result = await manager.sendProactivePush({
+        text,
+        weixinUserId,
+        bindingEpoch: recipient.bindingEpoch,
+        sessionId: agent.id,
+        accountRevision: recipient.accountRevision,
+        fromCurrentTurn: Boolean(source),
+        source: 'DSH Agent',
+        businessId: 'dsh-weixin/agent-push',
+        signal,
+      })
+      if (result.eligibleCount === 0) {
+        throw new ChannelError('permission_denied', '该微信用户已无法接收主动推送。')
+      }
+      if (result.deliveredCount > 0) return `微信消息已发送给「${recipient.label}」。`
+      throw new ChannelError('delivery_failed', '微信发送未确认，请先在微信检查送达情况。')
+    },
+  }, {
+    when: ({ agent }) => Boolean(agent && accountManager?.canAgentPush(agent.id)),
   })
-  const channelReady = initializeChannel().catch(() => {
-    if (!lifetime.signal.aborted) ctx.logger.warn('dsh-weixin: channel service unavailable in this profile')
+
+  const ready = initializeAll().catch(() => {
+    initializationError = '无法初始化微信插件，请检查 DSH 凭据存储和工作目录配置。'
   })
 
   ctx.effect(() => async () => {
     lifetime.abort()
     detachRestriction()
-    binding?.abort.abort()
-    polling?.abort.abort()
-    await Promise.allSettled([init, binding?.task, polling?.task, disconnecting, granting, pushing, channelReady, channelInbound?.settle()])
+    await ready.catch(() => {})
+    await accountManager?.close()
+    await sessionRouter?.dispose()
     await channel?.close()
-  }, 'dsh-weixin: stop binding and message polling')
+  }, 'dsh-weixin: stop multi-user polling and router')
 
   ctx.inject(['connection'], scope => {
     for (const action of ACTIONS) {
@@ -114,232 +206,125 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     }
   })
 
-  async function initialize(): Promise<void> {
-    if (options.ownerInteractions) options.ownerWorkspace = await resolveWorkspace(config.ownerWorkspace)
-    await settings.load()
-    const record = await ctx.credentials.readRecord(AUTH_KEY)
-    lifetime.signal.throwIfAborted()
-    if (record?.kind === 'grant') {
-      const payload = record.payload as (Partial<Auth> & { bindingEpoch?: unknown }) | null
-      if (typeof payload?.token === 'string' && payload.token) {
-        const auth = {
-          token: payload.token, botId: payload.botId, baseUrl: payload.baseUrl,
-          ownerId: typeof payload.ownerId === 'string' ? payload.ownerId : undefined,
-        }
-        const grant = await ctx.credentials.readRecord(OWNER_GRANT_KEY)
-        const recorded = grant?.kind === 'grant' ? grant.payload as { id?: unknown } | null : undefined
-        const epoch = typeof payload.bindingEpoch === 'string' && payload.bindingEpoch ? payload.bindingEpoch : randomUUID()
-        if (epoch !== payload.bindingEpoch) {
-          try {
-            await ctx.credentials.modifyRecord(AUTH_KEY, async () => ({ kind: 'grant', payload: { ...payload, bindingEpoch: epoch } }))
-          } catch {
-            connect(auth, undefined, optionsAvailable(auth) && recorded?.id === grantId(auth))
-            return
-          }
-        }
-        connect(auth, epoch, optionsAvailable(auth) && recorded?.id === grantId(auth))
-        return
-      }
-    }
-    status = { state: 'disconnected' }
-    if (terminal) startBinding()
+  function currentChannelBinding(): ChannelBinding | undefined {
+    return accountManager?.primaryBinding()
   }
 
-  async function initializeChannel(): Promise<void> {
+  async function initializeAll(): Promise<void> {
     const profile = ctx.get('profileContext') as { dir?: unknown } | undefined
-    if (typeof profile?.dir !== 'string') return
+    if (typeof profile?.dir !== 'string') {
+      throw new Error('Missing profileContext dir')
+    }
     const runtime = await ChannelRuntime.open(profile.dir, currentChannelBinding)
     if (lifetime.signal.aborted) {
       await runtime.close()
       return
     }
     channel = runtime
-    runtime.store.putConsumer({ consumerId: clawbotCapability.consumerId, title: clawbotCapability.title,
-      version: '1', description: clawbotCapability.description })
-    runtime.store.putTarget({ targetId: clawbotCapability.targetId, title: clawbotCapability.title,
-      description: clawbotCapability.description, examples: [...clawbotCapability.examples],
-      accepts: ['text', 'file'], repliesWith: ['text', 'file'], ref: { kind: 'clawbot', roleId: DEFAULT_ROLE_ID },
-    }, clawbotCapability.consumerId)
-    channelInbound = new ChannelInbound(ctx, runtime, modelRouter, clawbotCapability)
-    new WeixinChannelService(ctx, runtime)
-  }
-
-  function currentChannelBinding(): ChannelBinding | undefined {
-    const auth = account
-    if (lifetime.signal.aborted || !auth?.ownerId || !bindingEpoch || !polling || disconnecting || granting
-      || status.state !== 'connected') return undefined
-    return { auth: { ...auth, ownerId: auth.ownerId }, epoch: bindingEpoch,
-      signal: AbortSignal.any([lifetime.signal, polling.abort.signal]), destination: () => ownerDestination(ctx, auth) }
-  }
-
-  function optionsAvailable(auth: Auth): boolean {
-    return Boolean(auth.ownerId && (options.ownerInteractions || options.ownerScheduledPush))
-  }
-
-  function grantId(auth: Auth): string {
-    return createHash('sha256').update(JSON.stringify([auth.botId, auth.ownerId, auth.token, options])).digest('hex')
-  }
-
-  function connect(auth: Auth, epoch?: string, granted = false): void {
-    if (lifetime.signal.aborted) return
-    account = auth
-    bindingEpoch = epoch
-    status = {
-      state: 'connected', botId: auth.botId, hasCredential: true, canPush: Boolean(auth.ownerId),
-      ownerGrantAvailable: optionsAvailable(auth), ownerGranted: granted,
-    }
-    const abort = new AbortController()
-    const signal = AbortSignal.any([lifetime.signal, abort.signal])
-    polling = {
-      abort,
-      task: runChats(ctx, auth, signal, granted ? options : { ownerInteractions: false, ownerScheduledPush: false },
-        settings, {
-          builtinInbox: channelReady.then(() => channel && epoch
-            ? { store: channel.store, delivery: channel.delivery, bindingEpoch: epoch } : undefined),
-          authorizedCapabilities: () => {
-            const active = currentChannelBinding()
-            return active && active.epoch === epoch ? channel?.authorizedCapabilities(active) ?? [] : []
-          },
-          routeInbound: async (text, token, messageId, input) => {
-            await channelReady
-            const active = currentChannelBinding()
-            if (!active || active.epoch !== epoch || signal.aborted || !channelInbound) return false
-            return channelInbound.receive(active, text, token, messageId, input)
-          },
-        }).catch((error: unknown) => {
-        if (signal.aborted) return
-        status = {
-          state: 'error', botId: auth.botId, hasCredential: true,
-          error: error instanceof ExpiredCredentialError ? '微信连接已失效，请解绑后重新扫码。' : '微信消息服务已停止，请重新连接。',
-        }
-      }),
-    }
-  }
-
-  function startBinding(): void {
-    if (binding || account || disconnecting || initializationFailed) return
-    lifetime.signal.throwIfAborted()
-    const current: Binding = { abort: new AbortController() }
-    binding = current
-    status = { state: 'starting' }
-    const signal = AbortSignal.any([current.abort.signal, lifetime.signal])
-    current.task = bind({
-      async showQr(content) {
-        const qr = await QRCode.toDataURL(content, { width: 300, margin: 2, errorCorrectionLevel: 'M' })
-        signal.throwIfAborted()
-        status = { state: 'waiting', qr }
-        if (terminal) {
-          const image = await import('qrcode-terminal')
-          signal.throwIfAborted()
-          image.default.generate(content, { small: true })
-          console.info('请使用微信扫描上方二维码。')
-        }
-      },
-      scanned() {
-        signal.throwIfAborted()
-        status = { state: 'scanned' }
-      },
-      async verify(challengeSignal) {
-        challengeSignal.throwIfAborted()
-        status = { state: 'need-verification' }
-        if (terminal) {
-          const input = createInterface({ input: process.stdin, output: process.stdout })
-          try {
-            return (await input.question('输入手机微信显示的数字：', { signal: challengeSignal })).trim()
-          } finally {
-            input.close()
-          }
-        }
-        let onAbort: () => void = () => {}
-        try {
-          return await new Promise<string>((resolve, reject) => {
-            current.submitCode = resolve
-            onAbort = () => reject(challengeSignal.reason)
-            challengeSignal.addEventListener('abort', onAbort, { once: true })
-          })
-        } finally {
-          delete current.submitCode
-          challengeSignal.removeEventListener('abort', onAbort)
-        }
-      },
-    }, signal).then(async auth => {
-      signal.throwIfAborted()
-      current.committing = true
-      await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
-      const epoch = randomUUID()
-      await ctx.credentials.modifyRecord(AUTH_KEY, async () => ({ kind: 'grant', payload: { ...auth, bindingEpoch: epoch } }))
-      connect(auth, epoch)
-      if (terminal && !lifetime.signal.aborted) console.info('微信已连接。')
-    }).catch((error: unknown) => {
-      if (signal.aborted) return
-      const message = error instanceof Error && /[\u4e00-\u9fff]/u.test(error.message)
-        ? error.message
-        : '连接超时或无法保存微信凭据，请重新连接。'
-      status = { state: 'error', error: message }
-      if (terminal) console.warn(message)
-    }).finally(() => {
-      if (binding === current) binding = undefined
+    runtime.store.putConsumer({
+      consumerId: clawbotCapability.consumerId,
+      title: clawbotCapability.title,
+      version: '1',
+      description: clawbotCapability.description,
     })
+    runtime.store.putTarget({
+      targetId: clawbotCapability.targetId,
+      title: clawbotCapability.title,
+      description: clawbotCapability.description,
+      examples: [...clawbotCapability.examples],
+      accepts: ['text', 'file'],
+      repliesWith: ['text', 'file'],
+      ref: { kind: 'clawbot', roleId: DEFAULT_ROLE_ID },
+    }, clawbotCapability.consumerId)
+
+    const accounts = new AccountConfigStore(runtime.store.database())
+    accountStore = accounts
+    runtime.inboxSelection = epoch => {
+      const account = accounts.list().find(item => item.bindingEpoch === epoch)
+      return account?.routing.mode === 'inbox' ? account.routing : undefined
+    }
+    runtime.allBindings = () => accountManager?.activeBindings() ?? []
+    const inbound = new ChannelInbound(ctx, runtime)
+
+    const router = new WeixinSessionRouter({
+      ctx,
+      store: runtime.store,
+      accounts,
+      signal: lifetime.signal,
+      deliverReply: async item => {
+        await accountManager?.deliverReply(item.accountId, item.peerId, item.contextToken, item.text, item.requestId)
+      },
+      showTyping: async (accountId, peerId, contextToken, turnSignal) => {
+        await accountManager?.sendTypingIndicator(accountId, peerId, contextToken, turnSignal)
+      },
+      installAgentTools: (accountId, agentCtx, isWeixinTurn) => runtime.agentTools.install(
+        agentCtx,
+        () => isWeixinTurn() && accounts.get(accountId)?.enabled === true,
+      ),
+    })
+    sessionRouter = router
+
+    const manager = new WeixinAccountManager({
+      ctx,
+      store: runtime.store,
+      accounts,
+      router,
+      signal: lifetime.signal,
+      terminal,
+      listPlugins: () => runtime.listPlugins(),
+      listInboxTargets: () => runtime.listInboxTargets(),
+      deliverToInbox: (binding, text, token, messageId, attachments) =>
+        inbound.receiveInbox(binding, text, token, messageId, attachments),
+    })
+    accountManager = manager
+    runtime.setTargetedPushEnabled(
+      (bindingEpoch, weixinUserId) => Boolean(manager.pushRecipient(weixinUserId, bindingEpoch)),
+      () => accounts.list().length === 1,
+    )
+
+    new WeixinChannelService(ctx, runtime)
+
+    await manager.initialize()
+    if (terminal && manager.listViews().accounts.length === 0) {
+      manager.startBind()
+    }
   }
 
-  async function refreshBinding(): Promise<void> {
-    if (refreshingBinding) return refreshingBinding
-    refreshingBinding = (async () => {
-      // Only replace a QR while the current binding is still waiting for its
-      // first scan. Keep this check and abort together, before the first await.
-      if (status.state === 'waiting' && binding && !binding.committing) {
-        const current = binding
-        current.abort.abort()
-        await current.task
-        if (!account && status.state === 'waiting') status = { state: 'disconnected' }
+  function legacyStatus(): BindingStatus {
+    if (initializationError) return { state: 'error', error: initializationError }
+    if (!accountManager) return { state: 'starting' }
+    const overview = accountManager.listViews()
+    if (overview.bind.state !== 'idle') {
+      return {
+        state: overview.bind.state,
+        qr: overview.bind.qr,
+        error: overview.bind.error,
       }
-      if (status.state === 'disconnected' || (status.state === 'error' && !status.hasCredential)) {
-        startBinding()
+    }
+    const connected = overview.accounts.find(a => a.state === 'connected')
+    if (connected) {
+      return {
+        state: 'connected',
+        botId: connected.botId,
+        hasCredential: true,
+        canPush: overview.accounts.some(a => a.canPush),
       }
-      // starting means a bind is already in flight; scanned, verification,
-      // connected, and credential-backed errors must never be interrupted.
-    })()
-    try { await refreshingBinding }
-    finally { refreshingBinding = undefined }
+    }
+    const errored = overview.accounts.find(a => a.state === 'expired' || a.state === 'error')
+    if (errored) {
+      return {
+        state: 'error',
+        botId: errored.botId,
+        hasCredential: true,
+        error: errored.error,
+      }
+    }
+    return { state: 'disconnected' }
   }
 
   function channelAccess(): ChannelAccessView {
-    const view = channel?.accessView(true) ?? { ready: false, smartRouting: false, requests: [] }
-    const binding = currentChannelBinding()
-    if (!binding || !channel) return view
-    const runtime = channel
-    const recent = runtime.store.listRoutes(binding.epoch, binding.auth.ownerId, 8).reverse().map(record => {
-      const target = record.targetId ? runtime.targets.get(record.targetId) : undefined
-      const allowed = target && (runtime.targetAllowed(target, binding, 'inbound.auto') || runtime.targetAllowed(target, binding, 'inbound.explicit'))
-      const capability = record.decision === 'default' ? clawbotCapability.title : allowed ? target.target.title : undefined
-      return { at: record.createdAt, decision: record.decision, strategy: record.strategy,
-        outcome: record.outcome, capability, replied: Boolean(record.replyText || record.hasFile) }
-    })
-    return { ...view, routing: { source: 'built-in', decisionMode: 'model-only', recent } }
-  }
-
-  async function disconnect(): Promise<void> {
-    if (disconnecting) return disconnecting
-    if (!account) return
-    disconnecting = (async () => {
-      await granting?.catch(() => {})
-      polling?.abort.abort()
-      await Promise.allSettled([polling?.task, pushing])
-      try {
-        await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
-        await ctx.credentials.deleteRecord(AUTH_KEY)
-      } catch (error) {
-        if (account) connect(account, bindingEpoch)
-        throw error
-      }
-      if (bindingEpoch && account?.ownerId) channel?.store.clearRoutingHistory(bindingEpoch, account.ownerId)
-      account = undefined
-      bindingEpoch = undefined
-      polling = undefined
-      status = { state: 'disconnected' }
-    })()
-    try { await disconnecting }
-    finally { disconnecting = undefined }
+    const view = channel?.accessView(false) ?? { ready: false, smartRouting: false, requests: [] }
+    return { ...view, exclusive: undefined }
   }
 
   async function respond(action: Action, request: Request): Promise<Response> {
@@ -350,203 +335,164 @@ export function applyWeixin(ctx: Context, config: Config = {}): void {
     if (incoming?.type !== 'client-request' || typeof incoming.rpcId !== 'string' || incoming.rpcId.length > 128 || incoming.method !== ROUTE + action) {
       return new Response(null, { status: 400, headers })
     }
-    await init
+    await ready
     let result: ConnectionRpcResult<ActionResult>
     try {
-      const value = await perform(action, incoming.payload, request.signal)
+      const value = await perform(action, incoming.payload)
       result = { ok: true, value }
     } catch (error) {
-      const message = error instanceof PushError || error instanceof SettingsError || error instanceof ChannelError
+      const message = error instanceof ChannelError
         ? error.message
-        : action === 'settings' || action === 'settings-save'
-          ? '无法读取或保存微信 ClawBot 设置，请重试。'
-          : '微信连接操作失败，请刷新状态后重试。'
-      const code = error instanceof SettingsError ? `dsh-weixin/settings-${error.code}`
-        : error instanceof ChannelError ? `dsh-weixin/channel-${error.code}` : 'dsh-weixin/operation-failed'
+        : '微信操作失败，请刷新状态后重试。'
+      const code = error instanceof ChannelError ? `dsh-weixin/channel-${error.code}` : 'dsh-weixin/operation-failed'
       result = { ok: false, error: { code, message, details: {} } }
     }
     return Response.json({ type: 'server-response', rpcId: incoming.rpcId, result }, { headers })
   }
 
-  async function currentOwnerRole(): Promise<string | null> {
-    const auth = account
-    if (!auth?.ownerId) return null
-    const selected = await readRoleSelection(ctx, auth, auth.ownerId)
-    return settings.role(selected)?.id ?? DEFAULT_ROLE_ID
-  }
-
-  async function perform(action: Action, payload: unknown, requestSignal: AbortSignal): Promise<ActionResult> {
+  async function perform(action: Action, payload: unknown): Promise<ActionResult> {
     lifetime.signal.throwIfAborted()
+    if (!accountManager || !channel || !accountStore) {
+      if (action === 'status') return legacyStatus()
+      throw new ChannelError('channel_unavailable', initializationError ?? '微信通道暂不可用。')
+    }
+
     switch (action) {
-      case 'status': {
-        const activeRoleId = await currentOwnerRole()
-        return activeRoleId === null ? status : { ...status, activeRoleId }
+      case 'accounts':
+        return accountManager.listViews()
+      case 'account-bind-start': {
+        const targetId = (payload as { accountId?: unknown } | null)?.accountId
+        const accountId = typeof targetId === 'string' && targetId.trim() ? targetId.trim() : undefined
+        return accountManager.startBind(accountId)
       }
+      case 'account-bind-status':
+        return accountManager.bindStatus()
+      case 'account-bind-verify': {
+        const code = (payload as { code?: unknown } | null)?.code
+        if (typeof code !== 'string') throw new ChannelError('invalid_access', '请输入验证码。')
+        return accountManager.submitVerifyCode(code.trim())
+      }
+      case 'account-bind-cancel':
+        return accountManager.cancelBind()
+      case 'account-configure': {
+        const { accountId, update } = parseAccountUpdate(payload)
+        if (update.routing?.mode === 'inbox'
+          && !channel.listInboxTargets().some(item => item.id === update.routing?.inboxTargetId)) {
+          throw new ChannelError('invalid_access', '请选择已注册且在线的插件收件箱。')
+        }
+        return accountManager.configureAccount(accountId, update)
+      }
+      case 'account-disconnect': {
+        const accountId = (payload as { accountId?: unknown } | null)?.accountId
+        if (typeof accountId !== 'string' || !accountId.trim()) {
+          throw new ChannelError('invalid_access', '请指定要解绑的微信账号。')
+        }
+        return accountManager.disconnectAccount(accountId.trim())
+      }
+      case 'sessions': {
+        const query = typeof (payload as { query?: unknown } | null)?.query === 'string'
+          ? (payload as { query: string }).query
+          : ''
+        return { items: await listSelectableSessions(ctx, query) }
+      }
+      case 'status':
+        return legacyStatus()
       case 'start':
-        if ((payload as { refresh?: unknown } | null)?.refresh === true) await refreshBinding()
-        else startBinding()
-        break
+        accountManager.startBind()
+        return legacyStatus()
       case 'verify': {
         const code = (payload as { code?: unknown } | null)?.code
-        if (!binding?.submitCode || typeof code !== 'string' || !/^\d{4,8}$/u.test(code)) {
-          throw new Error('Invalid or unexpected verification code')
-        }
-        const submit = binding.submitCode
-        delete binding.submitCode
-        submit(code)
-        status = { state: 'scanned' }
-        break
+        if (typeof code !== 'string') throw new ChannelError('invalid_access', '请输入验证码。')
+        accountManager.submitVerifyCode(code.trim())
+        return legacyStatus()
       }
       case 'cancel':
-        if (binding && !binding.committing) {
-          const current = binding
-          current.abort.abort()
-          await current.task
-          if (!binding && !account) status = { state: 'disconnected' }
-        }
-        break
-      case 'disconnect':
-        await disconnect()
-        break
-      case 'push':
-        await push(payload, requestSignal)
-        break
-      case 'owner-grant':
-        await changeOwnerGrant((payload as { enabled?: unknown } | null)?.enabled)
-        break
-      case 'settings':
-        return {
-          ...await settings.page(AbortSignal.any([lifetime.signal, requestSignal])),
-          roles: settings.roles, activeRoleId: await currentOwnerRole(),
-        }
-      case 'settings-save':
-        return settings.save(payload, AbortSignal.any([lifetime.signal, requestSignal]))
-      case 'role-use': {
-        const auth = account
-        const roleId = (payload as { roleId?: unknown } | null)?.roleId
-        if (!auth?.ownerId || status.state !== 'connected' || disconnecting || typeof roleId !== 'string' || !settings.role(roleId)) {
-          throw new SettingsError('当前微信账号无法切换到这个角色。', 'switch-unavailable')
-        }
-        await writeRoleSelection(ctx, auth, auth.ownerId, roleId)
-        return { activeRoleId: roleId }
+        await accountManager.cancelBind()
+        return legacyStatus()
+      case 'disconnect': {
+        const first = accountManager.listViews().accounts[0]
+        if (first) await accountManager.disconnectAccount(first.accountId)
+        return legacyStatus()
       }
-      case 'role-polish': {
-        const input = parsePolishInput(payload)
-        return polishPrompt(ctx, input, AbortSignal.any([lifetime.signal, requestSignal]))
+      case 'channel-access': {
+        const accountId = typeof (payload as { accountId?: unknown } | null)?.accountId === 'string'
+          ? (payload as { accountId: string }).accountId.trim()
+          : ''
+        if (accountId) {
+          const epoch = accountManager.bindingEpochForAccount(accountId)
+          if (!epoch) throw new ChannelError('invalid_access', '未找到指定的微信账号。')
+          return channel.accessViewForEpoch(epoch)
+        }
+        return channelAccess()
+      }
+      case 'channel-configure': {
+        const accountId = typeof (payload as { accountId?: unknown } | null)?.accountId === 'string'
+          ? (payload as { accountId: string }).accountId.trim()
+          : ''
+        const update = parseModeUpdate(payload)
+        if (accountId) {
+          const epoch = accountManager.bindingEpochForAccount(accountId)
+          if (!epoch) throw new ChannelError('invalid_access', '未找到指定的微信账号。')
+          channel.configureModeForEpoch(epoch, update)
+          return channel.accessViewForEpoch(epoch)
+        }
+        channel.configureMode(update)
+        return channelAccess()
       }
       case 'message-history': {
-        await channelReady
-        const binding = currentChannelBinding()
-        const query = (payload ?? {}) as { id?: unknown; direction?: unknown; before?: unknown }
+        const query = (payload ?? {}) as {
+          accountId?: unknown
+          id?: unknown
+          direction?: unknown
+          before?: unknown
+          view?: unknown
+          businessId?: unknown
+          groupId?: unknown
+          search?: unknown
+        }
+        const selectedEpoch = typeof query.accountId === 'string' && query.accountId.trim()
+          ? accountManager.bindingEpochForAccount(query.accountId.trim())
+          : currentChannelBinding()?.epoch ?? accountManager.listViews().accounts[0]?.bindingEpoch
+        if (!selectedEpoch) return { items: [] }
+
         if (query.id !== undefined) {
           if (typeof query.id !== 'string' || !query.id || query.id.length > 256) {
             throw new ChannelError('invalid_history', '消息记录请求无效。')
           }
-          const detail = binding && channel?.store.messageDetails(binding.epoch, query.id)
+          const detail = channel.store.messageDetails(selectedEpoch, query.id)
           if (!detail) throw new ChannelError('message_not_found', '这条消息已不可用。')
           return detail
         }
-        if ((query.direction !== undefined && query.direction !== 'inbound' && query.direction !== 'outbound')
-          || (query.before !== undefined && (typeof query.before !== 'string' || !query.before || query.before.length > 256))) {
+        if (query.view === 'businesses') return channel.store.listMessageBusinesses(selectedEpoch)
+        if (query.before !== undefined && (typeof query.before !== 'string' || !query.before || query.before.length > 256)) {
           throw new ChannelError('invalid_history', '消息记录筛选无效。')
         }
-        return binding && channel ? channel.store.listMessages(binding.epoch, {
-          direction: query.direction, before: query.before, limit: 40,
-        }) : { items: [] }
-      }
-      case 'channel-access':
-        await channelReady
-        return channelAccess()
-      case 'channel-decide': {
-        await channelReady
-        const { id, decision } = (payload ?? {}) as { id?: unknown; decision?: unknown }
-        if (!channel || typeof id !== 'string' || !/^[0-9a-f-]{36}$/u.test(id)
-          || (decision !== 'approved' && decision !== 'denied' && decision !== 'revoked')) {
-          throw new ChannelError('invalid_access', '这项微信通道申请无效。')
-        }
-        channel.decideAccess(id, decision)
-        return channelAccess()
-      }
-    }
-    return status
-  }
-
-  async function changeOwnerGrant(enabled: unknown): Promise<void> {
-    const auth = account
-    if (typeof enabled !== 'boolean' || !auth || !optionsAvailable(auth) || status.state !== 'connected' || disconnecting || granting) {
-      throw new PushError('当前连接无法设置微信远程授权。')
-    }
-    if (status.ownerGranted === enabled) return
-    granting = (async () => {
-      polling?.abort.abort()
-      await Promise.allSettled([polling?.task, pushing])
-      let saved = false
-      try {
-        if (enabled) await ctx.credentials.modifyRecord(OWNER_GRANT_KEY, async () => ({ kind: 'grant', payload: { id: grantId(auth) } }))
-        else await ctx.credentials.deleteRecord(OWNER_GRANT_KEY)
-        saved = true
-      } finally {
-        if (!disconnecting && account === auth) connect(auth, bindingEpoch, saved && enabled)
-      }
-    })()
-    try { await granting }
-    finally { granting = undefined }
-  }
-
-  async function push(payload: unknown, requestSignal: AbortSignal): Promise<void> {
-    const auth = account
-    if (!auth?.ownerId || !polling || disconnecting || granting || status.state !== 'connected') throw new PushError('请先扫码连接微信。')
-    if (pushing) throw new PushError('有一条消息正在发送，请稍后再试。')
-    const signal = AbortSignal.any([requestSignal, polling.abort.signal, lifetime.signal])
-    const input = payload as { text?: unknown; key?: unknown; file?: { name?: unknown; mime?: unknown; data?: unknown } } | null
-    const text = typeof input?.text === 'string' ? input.text.trim() : ''
-    if (Array.from(text).length > 6000) throw new PushError('文字不得超过 6000 字符。')
-    const source = input?.file
-    if (!text && !source) throw new PushError('请填写文字或选择一个文件。')
-    let attachment: { name: string; mime: string; bytes: Buffer } | undefined
-    if (source) {
-      const { name, data } = source
-      if (typeof name !== 'string' || !deliveryFileNameValid(name)
-        || typeof data !== 'string' || data.length > Math.ceil(MAX_FILE_BYTES / 3) * 4
-        || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(data)) {
-        throw new PushError('文件无效或超过 16 MiB。')
-      }
-      const bytes = Buffer.from(data, 'base64')
-      if (bytes.length === 0 || bytes.length > MAX_FILE_BYTES) throw new PushError('文件无效或超过 16 MiB。')
-      attachment = { name, bytes, mime: mimeForName(name) }
-    }
-    pushing = (async () => {
-      const target = await ownerDestination(ctx, auth)
-      if (!target) throw new PushError('请先用扫码账号向微信 ClawBot 发一条消息，再发送推送。')
-      if (channel && currentChannelBinding()) {
-        const result = await channel.webPush({ text, file: attachment }, typeof input?.key === 'string' ? input.key : randomUUID(), signal)
-        if (result?.status === 'accepted') return
-        throw new PushError(result?.status === 'partial' || result?.status === 'unknown'
-          ? '部分内容可能已发送，请在微信中查看。' : '微信推送失败，请回到微信发一条新消息后重试。')
-      }
-      let textSent = false
-      try {
-        if (text) {
-          const characters = Array.from(text)
-          for (let offset = 0; offset < characters.length; offset += 2000) {
-            const chunk = characters.slice(offset, offset + 2000).join('')
-            await recordDirectSend(channel && bindingEpoch ? { store: channel.store, bindingEpoch } : undefined,
-              { peerId: target.to, source: 'DSH Web 推送', text: chunk },
-              () => sendText(auth, target.to, chunk, target.contextToken, signal))
-            textSent = true
+        if (query.view === 'groups' || query.view === 'group-messages') {
+          if (typeof query.businessId !== 'string' || !query.businessId || query.businessId.length > 256
+            || (query.search !== undefined && (typeof query.search !== 'string' || query.search.length > 200))) {
+            throw new ChannelError('invalid_history', '消息记录筛选无效。')
           }
+          const { businessId, before, search, groupId } = query
+          if (query.view === 'group-messages') {
+            if (typeof groupId !== 'string' || !groupId || groupId.length > 256) {
+              throw new ChannelError('invalid_history', '消息记录筛选无效。')
+            }
+            return channel.store.listGroupMessages(selectedEpoch, { businessId, groupId, search, before, limit: 50 })
+          }
+          return channel.store.listMessageGroups(selectedEpoch, { businessId, search, before, limit: 40 })
         }
-        if (attachment) {
-          const file = attachment
-          await recordDirectSend(channel && bindingEpoch ? { store: channel.store, bindingEpoch } : undefined,
-            { peerId: target.to, source: 'DSH Web 推送', attachments: [file.name] },
-            () => sendAttachment(auth, target, file, signal))
+        if (query.view !== undefined && query.view !== 'time') {
+          throw new ChannelError('invalid_history', '消息记录请求无效。')
         }
-      } catch {
-        throw new PushError(textSent ? '部分内容可能已发送，请在微信中查看。' : '微信推送失败，请回到微信发一条新消息后重试。')
+        if (query.direction !== undefined && query.direction !== 'inbound' && query.direction !== 'outbound') {
+          throw new ChannelError('invalid_history', '消息记录筛选无效。')
+        }
+        return channel.store.listMessages(selectedEpoch, {
+          direction: query.direction,
+          before: query.before,
+          limit: 40,
+        })
       }
-    })()
-    try { await pushing }
-    finally { pushing = undefined }
+    }
   }
 }

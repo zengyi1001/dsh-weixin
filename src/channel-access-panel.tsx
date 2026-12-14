@@ -2,147 +2,160 @@ import { useEffect, useState } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { ChannelAccessView } from './channel/access-view.js'
 
-const permissionLabels = {
-  'send.text': '向扫码账号发送文字',
-  'send.file': '向扫码账号发送文件',
-  'inbound.explicit': '接收明确点名的请求',
-  'inbound.auto': '接收自动分派的请求',
-  'interaction.reply': '在当前任务中回复或追问',
-} as const
-
-const messagingPermissions = ['inbound.auto', 'interaction.reply', 'send.text'] as const
-
-const routeDecision: Record<string, string> = {
-  default: 'ClawBot 对话', invoke: '新开业务会话', continue: '续接业务会话', clarify: '等待确认', confirm: '确认澄清选项', repeatClarification: '继续澄清', catalog: '能力列表', failed: '分派失败',
-}
-const routeStrategy: Record<string, string> = {
-  scope: '通道范围', media: '媒体消息', choice: '用户确认', exact: '明确匹配', model: '模型判断',
-}
-const routeOutcome: Record<string, string> = {
-  handled: '已处理', selected: '已选中', queued: '已入箱', rejected: '未投递', unavailable: '暂不可用',
-}
-const routeTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-
-const statusLabels = { pending: '待审批', approved: '已授权', denied: '已拒绝', revoked: '已撤回' } as const
-type Decision = 'approved' | 'denied' | 'revoked'
-
-export function ChannelAccessPanel({ connection }: { connection: ConnectionHandle }) {
-  const [open, setOpen] = useState(false)
+export function ChannelAccessPanel({ connection, accountId, onDirtyChange }: {
+  connection: ConnectionHandle
+  accountId: string
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const [view, setView] = useState<ChannelAccessView>()
+  const [selection, setSelection] = useState<string[]>()
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [pending, setPending] = useState(false)
-  const [request, setRequest] = useState<{ id: string; decision: Decision }>()
-  const [revision, setRevision] = useState(0)
 
   useEffect(() => {
-    if (!open) return
     const controller = new AbortController()
-    async function load(): Promise<void> {
-      setPending(true)
-      setError('')
-      try {
-        const action = request ? 'channel-decide' : 'channel-access'
-        const result = await connection.rpc.call('/api', `dsh-weixin/${action}`, request ?? {}, controller.signal)
-        if (controller.signal.aborted) return
-        if (!result.ok || !result.value || typeof result.value !== 'object' || !Array.isArray((result.value as ChannelAccessView).requests)) {
-          setError(request ? '无法更新授权，请刷新后重试。' : '无法读取通道授权，请重试。')
-          return
-        }
-        setView(result.value as ChannelAccessView)
-      } catch {
-        if (!controller.signal.aborted) setError('无法连接本机 DSH 服务，请重试。')
-      } finally {
-        if (!controller.signal.aborted) setPending(false)
+    setPending(true)
+    setError('')
+    setNotice('')
+    setSelection(undefined)
+    void connection.rpc.call('/api', 'dsh-weixin/channel-access', { accountId }, controller.signal).then(result => {
+      if (controller.signal.aborted) return
+      if (!result.ok || !result.value || typeof result.value !== 'object') {
+        setError('无法读取插件授权设置，请重试。')
+        return
       }
-    }
-    void load()
+      setView(result.value as ChannelAccessView)
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('无法连接本机 DSH 服务，请重试。')
+    }).finally(() => {
+      if (!controller.signal.aborted) setPending(false)
+    })
     return () => controller.abort()
-  }, [connection, open, request, revision])
+  }, [connection, accountId])
+
+  const settings = view?.settings
+  const plugins = (view?.plugins ?? []).filter(plugin => plugin.push)
+  const supportedIds = plugins.map(plugin => plugin.id)
+  const saved = settings?.pushRestricted
+    ? settings.pushPlugins
+    : supportedIds
+  const authorized = new Set(selection ?? saved)
+  const dirty = Boolean(settings && selection && (
+    !settings.pushRestricted || selection.length !== saved.length || saved.some(id => !authorized.has(id))
+  ))
+
+  useEffect(() => { onDirtyChange?.(dirty) }, [dirty, onDirtyChange])
+
+  function editSelection(ids: string[]): void {
+    setError('')
+    setNotice('')
+    setSelection(ids)
+  }
+
+  async function save(): Promise<void> {
+    if (!settings || !selection || !dirty || pending) return
+    setPending(true)
+    setError('')
+    setNotice('')
+    try {
+      const result = await connection.rpc.call('/api', 'dsh-weixin/channel-configure', {
+        accountId,
+        expectedRevision: settings.revision,
+        bindingId: settings.bindingId,
+        mode: 'normal',
+        inboundPlugins: settings.inboundPlugins,
+        pushRestricted: true,
+        pushPlugins: selection,
+      })
+      if (!result.ok || !result.value || typeof result.value !== 'object') {
+        setError('设置未保存。可能有其他窗口更新了授权，请刷新后重试。')
+        return
+      }
+      setView(result.value as ChannelAccessView)
+      setSelection(undefined)
+      setNotice('插件授权已保存')
+    } catch {
+      setError('无法保存插件授权设置，请重试。')
+    } finally {
+      setPending(false)
+    }
+  }
 
   return (
-    <details className="dsh-weixin-channel" open={open} onToggle={event => {
-      setRequest(undefined)
-      setOpen(event.currentTarget.open)
-    }}>
+    <section className="wx-group" aria-labelledby="plugin-access-title">
       <style>{`
-        .dsh-weixin-channel { max-width: 640px; margin-top: 20px; border-top: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }
-        .dsh-weixin-channel summary { padding: 14px 0; font-weight: 600; cursor: pointer; }
-        .dsh-weixin-channel summary:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, #4d6bfe); outline-offset: 2px; }
-        .dsh-weixin-channel .channel-summary, .dsh-weixin-channel .channel-actions {
-          display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+        .wx-push-heading {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          flex-wrap: wrap;
+          gap: 8px 16px;
+          padding-bottom: 8px;
+          border-bottom: 1px solid var(--wx-border-subtle);
         }
-        .dsh-weixin-channel .channel-actions { justify-content: flex-start; margin-top: 8px; }
-        .dsh-weixin-channel p { margin: 6px 0; }
-        .dsh-weixin-channel .channel-requests { list-style: none; padding: 0; margin: 0; }
-        .dsh-weixin-channel .channel-requests > li { padding: 14px 0; border-top: 1px solid var(--dsw-alias-border-l2, #e5e7eb); }
-        .dsh-weixin-channel .channel-permissions { padding-left: 20px; }
+        .wx-push-heading .wx-group-label { padding: 0; }
+        .wx-push-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+        .wx-push-row .wx-row-title { min-width: 0; overflow-wrap: anywhere; }
+        .wx-push-row .wx-row-desc { flex: none; }
       `}</style>
-      <summary>通道授权</summary>
-      <div aria-busy={pending}>
-        <div className="channel-summary">
-          <p className="dsh-weixin-hint">
-            {view?.routing ? '内置 SuperAgent · 模型统一决策' : view ? `智能分派${view.smartRouting ? '已启用' : '未启用'}` : '正在读取通道状态'}
-          </p>
-          <button type="button" className="dsh-weixin-button dsh-weixin-button-quiet" disabled={pending} onClick={() => {
-            setRequest(undefined)
-            setRevision(value => value + 1)
-          }}>刷新</button>
+
+      <div className="wx-push-heading">
+        <div>
+          <h3 id="plugin-access-title" className="wx-group-label">已授权的推送插件</h3>
+          <p className="wx-row-desc">仅列出已安装并注册微信推送能力的插件。</p>
         </div>
-        {error && <p role="alert">{error}</p>}
-        {Boolean(view?.routing?.recent.length) && (
-          <details>
-            <summary>最近的路由决定</summary>
-            <ul className="channel-requests">
-              {view?.routing?.recent.map((entry, index) => (
-                <li key={`${entry.at}-${index}`}>
-                  <time>{routeTime.format(entry.at)}</time>
-                  {' · '}{routeDecision[entry.decision] ?? '路由决定'}
-                  {entry.capability && ` · ${entry.capability}`}
-                  <div className="dsh-weixin-hint">
-                    {routeStrategy[entry.strategy] ?? '内置路由'}{' · '}{routeOutcome[entry.outcome] ?? '已记录'}
-                    {entry.replied && ' · 微信接口已接受回复'}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </details>
-        )}
-        {view && !view.ready && <p>微信通道服务暂不可用。</p>}
-        {view?.ready && view.requests.length === 0 && <p>已安装的插件申请使用微信通道后，会显示在这里。</p>}
-        {view && view.requests.length > 0 && (
-          <ul className="channel-requests">
-            {view.requests.map(item => (
-              <li key={item.id}>
-                <div className="channel-summary">
-                  <strong>{item.target ? `${item.consumer} · ${item.target}` : item.consumer}</strong>
-                  <span className="dsh-weixin-hint">{statusLabels[item.status]}</span>
-                </div>
-                <p className="dsh-weixin-hint">{item.source}</p>
-                {item.description && <p>{item.description}</p>}
-                <ul className="channel-permissions">
-                  {item.permissions.length === messagingPermissions.length && messagingPermissions.every(permission => item.permissions.includes(permission))
-                    ? <li>通过微信接收请求、回复并主动发送文字</li>
-                    : item.permissions.map(permission => <li key={permission}>{permissionLabels[permission]}</li>)}
-                </ul>
-                {item.status === 'pending' && <div className="channel-actions">
-                  <button type="button" className="dsh-weixin-button dsh-weixin-button-primary" disabled={pending}
-                    onClick={() => setRequest({ id: item.id, decision: 'approved' })}>批准申请</button>
-                  <button type="button" className="dsh-weixin-button" disabled={pending}
-                    onClick={() => setRequest({ id: item.id, decision: 'denied' })}>拒绝</button>
-                </div>}
-                {item.status === 'approved' && <div className="channel-actions">
-                  <button type="button" className="dsh-weixin-button dsh-weixin-button-danger" disabled={pending}
-                    onClick={() => setRequest({ id: item.id, decision: 'revoked' })}>撤回授权</button>
-                </div>}
-                {(item.status === 'denied' || item.status === 'revoked') && <div className="channel-actions">
-                  <button type="button" className="dsh-weixin-button" disabled={pending}
-                    onClick={() => setRequest({ id: item.id, decision: 'approved' })}>重新授权</button>
-                </div>}
-              </li>
+        {view?.ready && settings && plugins.some(plugin => !authorized.has(plugin.id)) && (
+          <select className="wx-input wx-select" aria-label="添加推送插件" value="" disabled={pending}
+            onChange={event => editSelection([...authorized, event.currentTarget.value])}>
+            <option value="" disabled>添加插件</option>
+            {plugins.filter(plugin => !authorized.has(plugin.id)).map(plugin => (
+              <option key={plugin.id} value={plugin.id}>{plugin.title}</option>
             ))}
-          </ul>
+          </select>
         )}
       </div>
-    </details>
+      {error && <p className="wx-toast is-error" role="alert">{error}</p>}
+      {notice && <p className="wx-toast is-notice" role="status">{notice}</p>}
+      {pending && !view && <p className="wx-row-desc" role="status">正在读取插件授权…</p>}
+      {view && !view.ready && <p className="wx-row-desc" role="status">该账号尚未完成绑定，请先扫码绑定后再配置插件授权。</p>}
+
+      {view?.ready && settings && (
+        <>
+          {plugins.length === 0 && (
+            <div className="wx-row">
+              <p className="wx-row-desc">当前没有可授权推送的已安装插件。</p>
+            </div>
+          )}
+          {plugins.length > 0 && !plugins.some(plugin => authorized.has(plugin.id)) && <div className="wx-row"><p className="wx-row-desc">还没有授权的推送插件。</p></div>}
+          {!settings.pushRestricted && supportedIds.length > 0 && (
+            <p className="wx-row-desc wx-push-legacy-note">当前授权覆盖所有支持推送的插件。保存变更后将以此处列表为准。</p>
+          )}
+          {plugins.filter(plugin => authorized.has(plugin.id)).map(plugin => (
+            <div className="wx-row wx-push-row" key={plugin.id}>
+              <span className="wx-row-title">{plugin.title}</span>
+              <button type="button" role="switch" className="wx-switch" disabled={pending}
+                aria-label={`允许${plugin.title}主动推送`} aria-checked={true}
+                onClick={() => editSelection([...authorized].filter(id => id !== plugin.id))}
+              ><span aria-hidden="true" /></button>
+            </div>
+          ))}
+
+          {dirty && (
+            <div className="wx-save-dock wx-settings-save" role="region" aria-label="保存插件授权">
+              <span className="wx-save-msg">插件授权已修改，尚未保存</span>
+              <div className="wx-push-actions">
+                <button type="button" className="dsh-weixin-button dsh-weixin-button-ghost dsh-weixin-button-sm"
+                  disabled={pending} onClick={() => { setSelection(undefined); setError(''); setNotice('') }}>放弃</button>
+                <button type="button" className="dsh-weixin-button dsh-weixin-button-primary dsh-weixin-button-sm"
+                  disabled={pending} onClick={() => void save()}>
+                  {pending ? '正在保存…' : '保存授权'}
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </section>
   )
 }

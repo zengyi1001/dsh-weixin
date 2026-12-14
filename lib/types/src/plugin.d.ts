@@ -4,4 +4,4 @@ export interface Config {
     ownerScheduledPush?: boolean;
     ownerWorkspace?: string;
 }
-export declare function applyWeixin(ctx: Context, config?: Config): void;
+export declare function applyWeixin(ctx: Context, _config?: Config): void;

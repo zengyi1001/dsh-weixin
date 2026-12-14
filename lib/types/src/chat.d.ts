@@ -1,18 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type Auth } from './ilink.js';
-import { type WeixinSettingsStore } from './settings.js';
 import { type Destination } from './tools.js';
 import { type DeliveryQueue } from './channel/delivery.js';
 import type { SqliteChannelStore } from './channel/store.js';
-import type { AuthorizedCapability } from './channel/service.js';
 type RouteInbound = (text: string, contextToken: string, messageId: string, options: {
     media: boolean;
-    clawbotConversationId: string;
+    mediaNames?: string[];
 }) => Promise<boolean>;
 interface ChatRouting {
     routeInbound?: RouteInbound;
-    authorizedCapabilities?(): readonly AuthorizedCapability[];
+    installAgentTools?(ctx: Context, current: () => boolean): {
+        has(name: string): boolean;
+        dispose(): void;
+    } | undefined;
     builtinInbox?: BuiltinInboxOptions | Promise<BuiltinInboxOptions | undefined>;
 }
 interface BuiltinInboxOptions {
@@ -26,8 +27,8 @@ export interface ChatOptions {
     ownerWorkspace?: string;
 }
 export declare const ALLOWED_WEIXIN_TOOLS: Set<string>;
-export declare function restrictWeixinAgent(agent: Agent): void;
+export declare function restrictWeixinAgent(agent: Agent, allowTargetedSend?: boolean): void;
 export declare function channelWorkspace(): Promise<string>;
 export declare function ownerDestination(ctx: Context, auth: Auth): Promise<Destination | undefined>;
-export declare function runChats(ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, settings: WeixinSettingsStore, routing?: ChatRouting | RouteInbound): Promise<void>;
+export declare function runChats(ctx: Context, auth: Auth, signal: AbortSignal, options: ChatOptions, routing?: ChatRouting | RouteInbound): Promise<void>;
 export {};

@@ -78,6 +78,8 @@ export function validateRoute(value: unknown, input: RoutingInput): RouteDecisio
       return { kind: 'default' }
     case 'catalog':
       return { kind: 'catalog' }
+    case 'unmatchedBusiness':
+      return { kind: 'unmatchedBusiness' }
     case 'repeatClarification':
       return input.clarification?.options.length ? { kind: 'repeatClarification' } : undefined
     case 'confirm':
@@ -91,26 +93,30 @@ export function validateRoute(value: unknown, input: RoutingInput): RouteDecisio
       }
       break
     case 'continue': {
-      const matching = input.waits.filter(wait => wait.interactionId === decision.interactionId
-        && (decision.waitId === undefined || wait.waitId === decision.waitId))
-      if (matching.length === 1) {
-        const { interactionId, waitId } = matching[0]
+      if (decision.waitId !== undefined) {
+        const wait = input.waits.find(item => item.interactionId === decision.interactionId && item.waitId === decision.waitId)
+        if (!wait) break
+        const { interactionId, waitId } = wait
         return { kind: 'continue', interactionId, waitId }
       }
-      if (matching.length === 0 && decision.waitId === undefined && typeof decision.interactionId === 'string'
+      if (typeof decision.interactionId === 'string'
         && input.conversations?.some(item => item.interactionId === decision.interactionId)) {
         return { kind: 'continue', interactionId: decision.interactionId }
       }
       break
     }
-    case 'clarify': {
+    case 'clarify':
+    case 'clarifyNewRequest': {
+      const active = Boolean(input.clarification?.options.length)
+      if (decision.kind === 'clarify' && active) return { kind: 'repeatClarification' }
+      if (decision.kind === 'clarifyNewRequest' && !active) break
       for (const wait of input.waits) ids.add(wait.waitId)
       for (const item of input.conversations ?? []) ids.add(item.interactionId)
       if (!Array.isArray(decision.candidateIds)) break
       const candidateIds = [...new Set(decision.candidateIds as unknown[])]
       if (candidateIds.length >= 2 && candidateIds.length <= 8
         && candidateIds.every((id): id is string => typeof id === 'string' && ids.has(id))) {
-        return { kind: 'clarify', candidateIds }
+        return { kind: decision.kind, candidateIds }
       }
       break
     }

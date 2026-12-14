@@ -1,8 +1,17 @@
 # 微信通道第三方插件接入指南
 
-本指南面向 DeepSeek Harness（DSH）Host 插件开发者。业务插件可以在同一个微信私聊里接收分派给自己的请求、回复和追问，也可以在后台任务实际结束后主动推送结果。用户在 DSH Web 批准同一份通道申请，插件就能使用该申请里包含的收发能力。
+本指南面向 DeepSeek Harness（DSH）Host 插件开发者。业务插件可以在普通模式提供 Agent 工具或主动推送，在独占模式接收微信消息并由插件自行回复。开发者可按业务需要组合接入。
 
-指南以 `dev` 分支当前构建的 `weixinChannel.apiVersion === 1` 为准。示例使用公开类型入口 `dsh-weixin/channel`，已在 DSH `0.2.3-alpha.2` 的 Web profile 联调。接入时请使用包含收件箱以及按 `targetId` 主动发送接口的构建。可从包的类型声明核对接口。 [公开入口](../src/channel/api.ts) · [服务契约](../src/channel/service.ts)
+指南使用 `weixinChannel.apiVersion === 1` 的公开类型入口 `dsh-weixin/channel`。使用下方新增的工具登记或推送授权查询接口时，请核对安装的微信插件是否包含对应方法。 [公开入口](../src/channel/api.ts) · [服务契约](../src/channel/service.ts)
+
+## 普通模式接入
+
+在 Host 插件已获取 `weixinChannel` 的作用域中调用 `registerConsumer()`。调用方身份由 DSH 加载器校验。
+
+- **供微信 Agent 调用。** 用 `consumer.registerAgentTools(definitions)` 登记标准 DSH `ToolDefinition`。工具注册后默认供微信独立会话调用。业务插件仍负责工具内的参数约束、权限检查与操作确认。
+- **后台主动推送。** 微信用户将会话绑定到插件收件箱后，插件可在后台任务实际结束时调用 `consumer.sendToOwner({ weixinUserId, text, idempotencyKey })`，将结果发给指定用户。
+
+下文介绍独占接收的业务会话和收件箱。
 
 ## 1. 接入前的分工
 
@@ -12,35 +21,37 @@
 | 业务插件 | 声明业务能力，维护会话状态，执行任务、校验业务操作的确认并保存结果。 |
 | DSH Host | 加载插件，提供会话、工作区、模型和工具权限。 |
 
-业务插件与微信插件应安装在**同一个 DSH profile**。在 Host 插件的 Cordis 作用域调用 `ctx.weixinChannel`，由 DSH 加载器核验插件身份。微信凭据由微信插件管理，第三方插件通过通道发送给绑定的扫码账号。普通 ClawBot 聊天与业务插件可以共用一个微信私聊入口，每条业务会话拥有自己的 `conversationId`。 [通道设计](weixin-channel-service-design.md)
+业务插件与微信插件应安装在**同一个 DSH profile**。在 Host 插件的 Cordis 作用域调用 `ctx.weixinChannel`，由 DSH 加载器核验插件身份。微信凭据由微信插件管理，第三方插件通过通道与绑定的扫码账号收发消息。
+
+**独占模式每次只选择一个接收方。** 来自绑定账号的新聊天消息直接进入该能力的收件箱，并复用同一个 `conversationId`。切换会取消上一接收方未交付的消息。切回普通模式后，新消息交给 DSH Agent。
 
 ## 2. 安装、登记能力和申请授权
 
 1. 在同一个 profile 安装微信插件和业务插件。已经构建好的本地业务插件可通过 `dsh plugin --profile web add "link:/实际路径/业务插件"` 安装。
 2. 在插件的 `apply` 中用 `ctx.inject(['weixinChannel'], callback)` 挂载可选接入。服务可用时 Cordis 调用该回调，业务插件的原生功能可以独立挂载。
 3. 在回调里调用一次 `registerConsumer()`，再对每个业务入口调用 `registerCapability()`，从返回值取得 `targetId` 和 `inbox`。
-4. 对该 `targetId` 调用 `requestAccess()`。它返回申请 ID。用户在 **DSH Web → 微信 ClawBot → 连接 → 通道授权** 找到申请并批准。
+4. 对该 `targetId` 调用 `requestAccess()`。它返回申请 ID。用户在 **DSH Web → 微信 ClawBot → 通道 → 独占模式** 找到申请并设为当前接收方。
 5. 使用 `consumer.getAccess()` 按申请 ID 查询状态。获批后，通道在领取、回复和实际发送时仍会校验当前授权。
 
 如果回调触发时还没扫码，申请会抛出 `owner_unbound`。可以在业务插件设置页提供重试，或像下面的示例一样低频重试。重复提交同一范围的申请会返回已有记录，用户已拒绝或撤回时，也会保留其决定。
 
 | 权限 | 何时申请 |
 | --- | --- |
-| `inbound.auto` | 让 SuperAgent 把自然语言请求分派到该能力。 |
-| `inbound.explicit` | 只在被明确点名时接收请求。当前匹配完整能力名称，或插件登记的完整 `/alias`。 |
+| `inbound.auto` | 申请作为独占接收方，接收绑定账号的新消息。 |
+| `inbound.explicit` | 兼容旧版通道的点名权限。新接入使用 `inbound.auto`。 |
 | `interaction.reply` | 在收到请求的同一业务会话中回复或追问。回传文件时同时声明 `repliesWith: ['text', 'file']`。 |
 | `send.text` | 在后台任务结束等场景，主动向扫码账号发文字。 |
 | `send.file` | 主动向扫码账号发文件。 |
 
-推荐把实际需要的权限放进**同一份带 `targetId` 的申请**。例如任务看板和定时任务都申请 `['inbound.auto', 'interaction.reply', 'send.text']`，用户批准一次即可在该能力上收发。如果插件只负责后台推送，可以用不带 `targetId` 的申请登记发送权限；发送时也使用对应的范围。
+将需要的权限放进**同一份带 `targetId` 的申请**。独占接收需要 `inbound.auto` 和 `interaction.reply`。任务看板和定时任务另外申请 `send.text`，获批的当前接收方可主动返回任务结果。仅发送的申请无法成为当前接收方。
 
 通道会按插件安装身份、当前微信绑定、能力和版本检查授权。换绑、改动登记的能力描述或版本后，按当下的范围重新申请。增加发送权限会产生新范围，需由用户批准。通道授权允许消息交互，创建、修改、执行和删除等业务操作仍按业务插件已有的权限及确认流程处理。 [授权实现](../src/channel/service.ts) · [授权状态与权限类型](../src/channel/access-view.ts)
 
 ### 怎样写能力描述
 
-给 `description` 写清楚插件处理哪类用户请求、有哪些动作，以及任务范围。为不同动作写出真实的用户例句，让 SuperAgent 能区分查询、执行和追问。比如「看板上有什么待验收」和「每天中午汇总新闻」应归属不同能力。会话继续时，插件可按 `conversationId` 读取自己的业务上下文。 `capabilityId` 用稳定的 ASCII 标识，例如 `taskboard`，以小写字母开头，可含数字和连字符，最长 32 个字符。
+给 `description` 写清楚插件处理哪类用户请求、有哪些动作，以及任务范围。用户在授权前会看到这份说明。插件可按 `conversationId` 读取自己的业务上下文，负责理解新消息和具体业务操作。`capabilityId` 用稳定的 ASCII 标识，例如 `taskboard`，以小写字母开头，可含数字和连字符，最长 32 个字符。
 
-`title` 和 `description` 用于授权展示和路由判断。把系统提示词、凭据、业务数据及工作区内容放在自己的执行侧。当前第三方收件箱接收文本；文件回传使用 `file: { name, bytes }`，一次可附一个文件。 [能力登记与路由](../src/channel/service.ts) · [路由决策](../src/channel/inbound.ts)
+`title` 和 `description` 用于展示独占接收方的能力。把系统提示词、凭据、业务数据及工作区内容放在自己的执行侧。当前第三方收件箱接收文本；文件回传使用 `file: { name, bytes }`，一次可附一个文件。 [能力登记与路由](../src/channel/service.ts) · [路由决策](../src/channel/inbound.ts)
 
 ## 3. 最小 Host 接入样本
 
@@ -147,9 +158,9 @@ sequenceDiagram
     participant W as 微信通道
     participant P as 业务插件
     P->>W: 登记能力并提交一份收发申请
-    U->>W: 在 DSH Web 批准
+    U->>W: 在 DSH Web 设为独占接收方
     U->>W: 在微信发送请求
-    W->>W: SuperAgent 分派并持久化入箱
+    W->>W: 投递到当前接收方的会话收件箱
     W-->>P: onAvailable
     P->>W: claimNext
     W-->>P: requestId、conversationId、claimToken
@@ -179,7 +190,11 @@ sequenceDiagram
 
 ## 5. 后台完成时主动推送
 
-当结果由 Web 手动执行、定时触发或后台流程产生时，持有该能力的 `ConsumerHandle` 即可调用 `sendToOwner()`。发生业务请求时的同步回复继续走 `claim.reply()`。主动推送指向当前绑定的扫码账号，接口接收 `targetId` 来限定使用哪项授权。
+业务插件通过 `claim.weixinUserId` 读取微信通道核验过的来源用户 ID。同一轮内回复使用 `claim.reply()`。如果需要在任务完成后通知原发起人，在确认收件前将 `weixinUserId` 和 `conversationId` 随任务一起保存，再在调用 `sendToOwner()` 时传回。
+
+定向发送由通道按 `weixinUserId` 查找有效绑定，并复查该用户当前绑定的插件收件箱及授权。提供 `conversationId` 时，通道还会校验会话属于该用户、插件和当前这次收件箱绑定。桌面端创建且没有微信来源的任务可以显式选择目标用户，省略 `conversationId`。只绑定一个微信账号时，兼容省略 `weixinUserId` 的调用，仍须通过收件箱校验。绑定多个账号时必须指定用户 ID。
+
+插件可以调用 `consumer.getPushAccess(weixinUserId)` 检查目标用户的收件箱授权。切换会话模式、更换收件箱、暂停微信消息收发或解绑，都会阻止原绑定后续发送。此前保存的账号级插件名单不构成收件箱授权。DSH Agent 使用 `weixin_send` 时，由工具校验调用会话当前绑定的微信用户，并请求本次发送审批。
 
 下面的函数可放在业务插件的完成事件或待发送任务里使用。调用前，把已经完成的业务结果持久化，并把用于发送的正文固定下来；同一条业务结果重试时使用原来的参数。
 
@@ -190,13 +205,15 @@ import type { ConsumerHandle, DeliveryReceipt } from 'dsh-weixin/channel'
 export function sendCompletedResult(
   consumer: ConsumerHandle,
   targetId: string,
-  result: { source: string; runId: string; text: string },
+  result: { weixinUserId: string; conversationId?: string; runId: string; text: string },
 ): DeliveryReceipt {
   const key = createHash('sha256')
-    .update(JSON.stringify([targetId, result.source, result.runId]))
+    .update(JSON.stringify([targetId, result.weixinUserId, result.runId]))
     .digest('hex')
   return consumer.sendToOwner({
     targetId,
+    weixinUserId: result.weixinUserId,
+    conversationId: result.conversationId,
     text: result.text,
     idempotencyKey: `completed:${key}`,
     retryIfUnsent: true,

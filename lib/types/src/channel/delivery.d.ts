@@ -21,6 +21,7 @@ interface DeliveryInput {
     key: string;
     content: DeliveryContent;
     source?: string;
+    businessId?: string;
     requestId?: string;
     retryIfUnsent?: boolean;
     signal: AbortSignal;

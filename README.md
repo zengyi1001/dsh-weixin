@@ -1,3 +1,5 @@
+> **历史归档**　本分支保留旧版独立界面、多账号、收件箱和路由实现。下文的安装示例属于旧版，若要复现本归档，请把安装地址中的 `#master` 换成 `#archive/legacy-channel-0.2`。当前 DSH 原生 IM 版本见 [master](https://github.com/zengyi1001/dsh-weixin/tree/master)。
+
 # 微信 ClawBot for DeepSeek Harness
 
 在微信里给电脑上的 DeepSeek Harness（DSH）发消息，把文字回复、文档和定时任务结果收回微信。

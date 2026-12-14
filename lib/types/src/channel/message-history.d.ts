@@ -6,6 +6,7 @@ export interface MessageRecordInput {
     peerId: string;
     direction: MessageDirection;
     source: string;
+    businessId?: string;
     status: string;
     text?: string;
     attachments?: string[];
@@ -27,9 +28,26 @@ export interface MessageHistoryEntry {
         strategy: string;
         outcome: string;
         capability?: string;
+        businessId?: string;
         conversationId?: string;
+        title?: string;
         requestId?: string;
     };
+}
+export interface MessageHistoryBusiness {
+    id: string;
+    name: string;
+}
+export interface MessageHistoryGroup {
+    id: string;
+    title: string;
+    kind: 'conversation' | 'push' | 'unthreaded';
+    at: number;
+    preview?: string;
+}
+export interface MessageHistoryGroupsPage {
+    items: MessageHistoryGroup[];
+    nextCursor?: string;
 }
 export interface MessageHistoryPage {
     items: MessageHistoryEntry[];
@@ -43,4 +61,4 @@ export interface MessageHistoryDetails {
 export declare function recordDirectSend(scope: {
     store: SqliteChannelStore;
     bindingEpoch: string;
-} | undefined, message: Pick<MessageRecordInput, 'peerId' | 'source' | 'text' | 'attachments' | 'requestId'>, send: () => Promise<void>): Promise<void>;
+} | undefined, message: Pick<MessageRecordInput, 'peerId' | 'source' | 'text' | 'attachments' | 'requestId' | 'businessId'>, send: () => Promise<void>): Promise<void>;

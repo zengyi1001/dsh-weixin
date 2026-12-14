@@ -20,7 +20,7 @@ export class InboxRuntime {
   private readonly listeners = new Map<RegisteredTarget, Set<() => void>>()
   private readonly wakeQueue = new Set<RegisteredTarget>()
   private timer?: ReturnType<typeof setInterval>
-  private ownerContext?: { epoch: string; token: string }
+  private readonly ownerContexts = new Map<string, string>()
   private closed = false
 
   constructor(private readonly runtime: ChannelRuntime) {}
@@ -30,7 +30,7 @@ export class InboxRuntime {
     clearInterval(this.timer)
     this.listeners.clear()
     this.wakeQueue.clear()
-    this.ownerContext = undefined
+    this.ownerContexts.clear()
   }
 
   enqueue(binding: ChannelBinding, token: string, peerMessage: InboundClaim,
@@ -42,7 +42,11 @@ export class InboxRuntime {
       accessVersion, receivePermission: permission, payload: { request, permission, accessVersion, requireAuto }, routeTrace,
     })
     if (result.accepted) {
-      this.ownerContext = { epoch: binding.epoch, token }
+      const liveEpochs = new Set(this.runtime.bindings().map(item => item.epoch))
+      for (const epoch of this.ownerContexts.keys()) {
+        if (!liveEpochs.has(epoch)) this.ownerContexts.delete(epoch)
+      }
+      this.ownerContexts.set(binding.epoch, token)
       const route = this.runtime.targets.get(request.targetId)
       if (route) this.wake(route)
     }
@@ -73,17 +77,18 @@ export class InboxRuntime {
       },
       claimNext: async () => {
         this.runtime.assertRegisteredRoute(route)
-        const binding = this.runtime.currentBinding()
-        if (!binding) return undefined
-        const permissions = (['inbound.explicit', 'inbound.auto'] as const).filter(permission =>
-          this.runtime.targetAllowed(route, binding, permission))
-        if (!permissions.length) return undefined
-        const workerId = randomUUID()
-        const record = store.claimInbox({
-          bindingEpoch: binding.epoch, peerId: binding.auth.ownerId, targetId: route.target.targetId,
-          workerId, leaseMs: LEASE_MS, accessVersion: this.runtime.targetAccessVersion(route), permissions,
-        })
-        return record ? this.formatClaim(route, binding, record, workerId) : undefined
+        for (const binding of this.runtime.bindings()) {
+          const permissions = (['inbound.explicit', 'inbound.auto'] as const).filter(permission =>
+            this.runtime.targetAllowed(route, binding, permission))
+          if (!permissions.length) continue
+          const workerId = randomUUID()
+          const record = store.claimInbox({
+            bindingEpoch: binding.epoch, peerId: binding.auth.ownerId, targetId: route.target.targetId,
+            workerId, leaseMs: LEASE_MS, accessVersion: this.runtime.inboxAccessVersion(route, binding), permissions,
+          })
+          if (record) return this.formatClaim(route, binding, record, workerId)
+        }
+        return undefined
       },
       ack: async token => {
         const { inboxId, workerId } = this.openClaim(route, token)
@@ -110,27 +115,27 @@ export class InboxRuntime {
 
   private wakePending(): void {
     if (this.closed || !this.listeners.size) return
-    const binding = this.runtime.currentBinding()
-    if (!binding) return
+    const bindings = new Map(this.runtime.bindings().map(binding => [binding.epoch, binding]))
     const pending = this.runtime.store.listPendingInboxConversations()
     for (const entry of pending) {
-      if (entry.bindingEpoch !== binding.epoch || entry.peerId !== binding.auth.ownerId) continue
+      const binding = bindings.get(entry.bindingEpoch)
+      if (!binding || entry.peerId !== binding.auth.ownerId) continue
       const route = this.runtime.targets.get(entry.targetId)
-      if (route && this.runtime.targetAccessVersion(route) === entry.accessVersion
+      if (route && this.runtime.inboxAccessVersion(route, binding) === entry.accessVersion
         && entry.receivePermission && this.runtime.targetAllowed(route, binding, entry.receivePermission)) this.wake(route)
     }
   }
 
   private openClaim(route: RegisteredTarget, token: string) {
     this.runtime.assertRegisteredRoute(route)
-    const binding = this.runtime.requireBinding()
     const [inboxId, workerId, extra] = typeof token === 'string' ? token.split(':') : []
     if (!inboxId || !workerId || extra !== undefined) throw invalidLease()
     const record = this.runtime.store.getInboxClaim({ inboxId, workerId })
-    if (!record || record.bindingEpoch !== binding.epoch || record.peerId !== binding.auth.ownerId
+    const binding = record && this.runtime.bindings().find(item => item.epoch === record.bindingEpoch)
+    if (!record || !binding || record.peerId !== binding.auth.ownerId
       || record.targetId !== route.target.targetId) throw invalidLease()
     const payload = record.payload as InboxPayload
-    if (payload.accessVersion !== this.runtime.targetAccessVersion(route)
+    if (payload.accessVersion !== this.runtime.inboxAccessVersion(route, binding)
       || !this.runtime.targetAllowed(route, binding, payload.permission)
       || (payload.requireAuto && !this.runtime.targetAllowed(route, binding, 'inbound.auto'))) throw invalidLease()
     return { inboxId, workerId, payload }
@@ -139,12 +144,13 @@ export class InboxRuntime {
   private formatClaim(route: RegisteredTarget, binding: ChannelBinding, record: InboxRecord, workerId: string): InboxClaim {
     const { request, permission, accessVersion } = record.payload as InboxPayload
     const claimToken = record.inboxId + ':' + workerId
-    const token = () => this.ownerContext?.epoch === binding.epoch ? this.ownerContext.token : undefined
+    const token = () => this.ownerContexts.get(binding.epoch)
     const validate = () => { this.openClaim(route, claimToken) }
     return {
       claimToken,
       conversationId: request.interactionId,
       requestId: request.requestId,
+      weixinUserId: record.peerId,
       text: request.text,
       stateRef: request.stateRef,
       waitId: request.waitId,

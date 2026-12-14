@@ -45,7 +45,7 @@ export function registerWeixinTools(
   const names = new Set<string>()
   ctx.tools.restrict({ allow: [] })
   ctx.tools.guard(exec => {
-    if (exec.agent !== agent || !names.has(exec.name) || !destination() || lifetime.aborted) {
+    if (names.has(exec.name) && (exec.agent !== agent || !destination() || lifetime.aborted)) {
       return { reason: 'Only the current Weixin turn can use its scoped Weixin tools' }
     }
     return undefined

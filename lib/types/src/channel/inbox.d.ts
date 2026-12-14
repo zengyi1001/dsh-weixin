@@ -7,7 +7,7 @@ export declare class InboxRuntime {
     private readonly listeners;
     private readonly wakeQueue;
     private timer?;
-    private ownerContext?;
+    private readonly ownerContexts;
     private closed;
     constructor(runtime: ChannelRuntime);
     close(): void;
