@@ -9,7 +9,7 @@ npm test
 npm pack --dry-run
 ```
 
-`npm test` 先构建，再使用本地模拟的 iLink 接口测试真实 Satori 适配器。新入口为 `index.ts`，构建结果在 `lib/im`。发布包只包含新入口依赖的代码。旧版源码和测试保留用于回查。
+`npm test` 先构建，再使用本地模拟的 iLink 接口测试真实 Satori 适配器。新入口为 `index.ts`，构建结果在 `lib/im`。发布包只包含新入口依赖的代码。旧版独立界面、会话收件箱、业务插件示例和测试已移至[旧版通道归档分支](https://github.com/zengyi1001/dsh-weixin/tree/archive/legacy-channel-0.2)。
 
 - `src/im/platform.ts` 向 IM Connector 注册微信，处理扫码、数字验证和凭据匹配。
 - `src/im/adapter.ts` 将私聊交给 Satori，并将 Agent 的文字和附件发送到绑定微信。DSH 负责会话、调度和通用 IM 工具。
