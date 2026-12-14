@@ -31,8 +31,4 @@ github:zengyi1001/dsh-weixin
 
 如需合并连续消息，可将 `debounceMs` 设为 3500。此时按最新一条消息重新计时，文字等 3.5 秒，图片、视频和文件等 6 秒，语音等 3 秒，单组最多等 15 秒。消息和轮询游标先一起写入本地数据库，重启后继续交付。详见[微信通道验收说明](docs/weixin-im-parity.md)。
 
-## 从旧版切换
-
-0.3 版移除了独立管理入口，暂不加载指定会话、业务插件收件箱和旧版发送工具。原有历史不会自动注入新会话。请勿同时启动两个使用相同微信凭据的客户端。仍使用 DSH 0.2 的用户可查看[旧版安装说明](https://github.com/zengyi1001/dsh-weixin/tree/029e57e8cadf3523bb358d60cd2f193b28994ad1)，安装时使用 `github:zengyi1001/dsh-weixin#029e57e8cadf3523bb358d60cd2f193b28994ad1`。
-
-构建及现有账号导入见[开发说明](README.zh_CN.md)。
+[开发说明](README.zh_CN.md)
