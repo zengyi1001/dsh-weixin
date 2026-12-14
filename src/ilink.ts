@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 const API = 'https://ilinkai.weixin.qq.com'
 // iLink encodes 0x00MMNNPP as a decimal string (3.0.0 => 196608).
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x00030000) }
-const CHANNEL_VERSION = '3.0.0/dsh-weixin-0.2.0'
+const CHANNEL_VERSION = '3.0.0/dsh-weixin-0.3.0'
 
 export interface Auth {
   token: string
@@ -15,6 +15,13 @@ export interface Auth {
 
 export interface InboundMessageItem {
   type?: number
+  msg_id?: string
+  ref_msg?: {
+    title?: string
+    message_item?: InboundMessageItem
+    svr_id?: string
+    partial_text?: { start: string; end: string; startindex: number; endindex: number; quotemd5?: string }
+  }
   text_item?: { text?: string }
   image_item?: { aeskey?: string; media?: MediaRef }
   voice_item?: { encode_type?: number; text?: string; sample_rate?: number; playtime?: number; media?: MediaRef }
@@ -33,6 +40,8 @@ export interface InboundMessage {
   group_id?: string
   context_token?: string
   message_id?: string | number
+  client_id?: string
+  create_time_ms?: number
   message_type?: number
   item_list?: InboundMessageItem[]
 }
@@ -85,9 +94,12 @@ async function readJson<T>(endpoint: string, url: URL, init: RequestInit): Promi
     if (response.status === 401 && new Headers(init.headers).has('Authorization')) throw new ExpiredCredentialError()
     throw new Error(`iLink ${endpoint}: HTTP ${response.status}`)
   }
-  const result = JSON.parse(await response.text(), (key, value: unknown, context?: { source: string }) => {
+  const body = await response.text()
+  if (!body.trim() && endpoint === 'sendmessage') throw new Error('iLink sendmessage: empty response body')
+  if (!body.trim() && endpoint === 'sendtyping') return {} as T
+  const result = JSON.parse(body, (key, value: unknown, context?: { source: string }) => {
     // Legacy iLink responses can encode 64-bit message IDs as JSON numbers.
-    if (key === 'message_id' && typeof value === 'number' && context && /^\d+$/u.test(context.source)) {
+    if (['message_id', 'svr_id', 'msg_id'].includes(key) && typeof value === 'number' && context && /^\d+$/u.test(context.source)) {
       return context.source
     }
     return value
@@ -99,8 +111,13 @@ async function readJson<T>(endpoint: string, url: URL, init: RequestInit): Promi
   return result
 }
 
-export async function bind(callbacks: BindingCallbacks, signal: AbortSignal): Promise<Auth> {
+export async function bind(callbacks: BindingCallbacks, signal: AbortSignal, verifyPin = false): Promise<Auth> {
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)])
+  return scan(callbacks, lifetime, 3, verifyPin)
+}
+
+async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remaining: number, verifyPin: boolean): Promise<Auth> {
+  lifetime.throwIfAborted()
   const qrUrl = new URL('/ilink/bot/get_bot_qrcode?bot_type=3', API)
   const qr = await readJson<{ qrcode?: string; qrcode_img_content?: string }>('get_bot_qrcode', qrUrl, {
     method: 'POST',
@@ -108,7 +125,7 @@ export async function bind(callbacks: BindingCallbacks, signal: AbortSignal): Pr
     headers: jsonHeaders(),
     body: JSON.stringify({
       local_token_list: [],
-      bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64'),
+      ...(verifyPin ? { bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64') } : {}),
     }),
   }).catch(() => {
     lifetime.throwIfAborted()
@@ -157,8 +174,10 @@ export async function bind(callbacks: BindingCallbacks, signal: AbortSignal): Pr
       case 'binded_redirect':
         throw new Error('微信未签发新凭据。请在微信中解除旧连接后重试。')
       case 'expired':
+        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1, verifyPin)
         throw new Error('二维码已过期，请重新生成。')
       case 'verify_code_blocked':
+        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1, verifyPin)
         throw new Error('验证码尝试次数过多，请重新扫码。')
       default:
         await sleep(500, undefined, { signal: lifetime })
@@ -179,6 +198,10 @@ async function botRpc<T>(auth: Auth, endpoint: string, payload: object, timeout:
   })
 }
 
+export async function notifyLifecycle(auth: Auth, running: boolean, signal: AbortSignal): Promise<void> {
+  await botRpc(auth, running ? 'msg/notifystart' : 'msg/notifystop', {}, 2500, signal)
+}
+
 export function mediaRpc<T>(auth: Auth, endpoint: string, payload: object, signal: AbortSignal): Promise<T> {
   return botRpc<T>(auth, endpoint, payload, 60_000, signal)
 }
@@ -196,16 +219,24 @@ export async function sendTyping(auth: Auth, to: string, ticket: string, active:
   await botRpc(auth, 'sendtyping', { ilink_user_id: to, typing_ticket: ticket, status: active ? 1 : 2 }, 8000, signal)
 }
 
-export async function sendText(auth: Auth, to: string, text: string, contextToken: string | undefined, signal: AbortSignal): Promise<void> {
-  await botRpc(auth, 'sendmessage', {
+export async function sendProgress(auth: Auth, to: string, token: string, runId: string, item: object, signal: AbortSignal): Promise<void> {
+  await publish(auth, to, token, item, signal, { runId })
+}
+
+export async function sendText(auth: Auth, to: string, text: string, contextToken: string | undefined, signal: AbortSignal,
+  options: { clientId?: string; runId?: string } = {}): Promise<string> {
+  return publish(auth, to, contextToken, { type: 1, text_item: { text } }, signal, options)
+}
+
+async function publish(auth: Auth, to: string, contextToken: string | undefined, item: object, signal: AbortSignal,
+  options: { clientId?: string; runId?: string }): Promise<string> {
+  const clientId = options.clientId ?? `dsh-${randomUUID()}`
+  const result = await botRpc<{ message_id?: string }>(auth, 'sendmessage', {
     msg: {
-      from_user_id: '',
-      to_user_id: to,
-      client_id: `dsh-${randomUUID()}`,
-      message_type: 2,
-      message_state: 2,
-      ...(contextToken ? { context_token: contextToken } : {}),
-      item_list: [{ type: 1, text_item: { text } }],
+      from_user_id: '', to_user_id: to, client_id: clientId,
+      message_type: 2, message_state: 2, context_token: contextToken,
+      run_id: options.runId, item_list: [item],
     },
   }, 15_000, signal)
+  return result.message_id ? String(result.message_id) : clientId
 }

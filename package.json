@@ -1,7 +1,7 @@
 {
   "name": "dsh-weixin",
-  "version": "0.2.1",
-  "description": "Weixin ClawBot channel for DeepSeek Harness, with media, owner delivery and approval",
+  "version": "0.3.0",
+  "description": "Weixin private messaging adapter for DeepSeek Harness IM",
   "keywords": [
     "deepseek-harness",
     "dsh-plugin",
@@ -15,103 +15,55 @@
     "directory": "."
   },
   "engines": {
-    "node": ">=22",
-    "dsh": "0.2.1-rc.5 || 0.2.2-rc.5 || 0.2.3-alpha.2"
+    "node": ">=22.13.0",
+    "dsh": "0.3.0-rc.1"
   },
   "type": "module",
-  "main": "lib/index.js",
-  "types": "lib/types/index.d.ts",
+  "main": "lib/im/index.js",
+  "types": "lib/im/index.d.ts",
   "exports": {
     ".": {
-      "types": "./lib/types/index.d.ts",
-      "default": "./lib/index.js"
+      "types": "./lib/im/index.d.ts",
+      "default": "./lib/im/index.js"
     },
-    "./client": {
-      "types": "./lib/types/client.d.ts",
-      "default": "./lib/client.js"
-    },
-    "./channel": {
-      "types": "./lib/types/src/channel/api.d.ts",
-      "default": "./lib/src/channel/api.js"
-    },
-    "./src/*": "./src/*",
-    "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json"
+    "./package.json": "./package.json"
   },
   "files": [
-    "lib",
-    "src",
+    "lib/im",
     "cordis.patch.yml",
     "README.md",
     "README.zh_CN.md",
-    "docs/partner-review.md",
-    "docs/weixin-channel-integration.md",
-    "locale/*.json"
+    "docs/weixin-im-parity.md"
   ],
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0 || ^4.2.0-alpha.1",
-    "@deepseek-ai/dsh-agent": "0.2.2-rc.5 || ^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-agent-default-model": "0.2.2-rc.5 || ^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-agent-preset": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-attachment": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-connection": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-credentials": "0.2.2-rc.5 || ^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session": "0.2.2-rc.5 || ^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session-persistence": "0.2.2-rc.5 || ^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-tools": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-user-approval": "0.2.2-rc.5 || 0.2.3-alpha.2",
-    "@deepseek-ai/dsh-user-questions": "0.2.2-rc.5 || 0.2.3-alpha.2"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
+    "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.2.0-alpha.1",
-    "@deepseek-ai/dsh-agent": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-agent-default-model": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-attachment": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-connection": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-locale": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-layout": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-renderer": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-sidebar": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-client-ui-slots": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-credentials": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-llm": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-schedule": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-session-persistence": "^0.2.3-alpha.2",
-    "@deepseek-ai/dsh-system-prompt": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-user-approval": "0.2.3-alpha.2",
-    "@deepseek-ai/dsh-user-questions": "0.2.3-alpha.2",
-    "@types/node": "^26.6.6",
-    "@types/qrcode": "^1.5.6",
-    "@types/react": "^18.3.0",
-    "react": "^18.2.0",
-    "tsdown": "^0.22.2",
-    "typescript": "^5.8.0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
+    "@deepseek-ai/cordis-plugin-im-markdown": "^4.0.1",
+    "@deepseek-ai/dsh-credentials": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-im": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-user-approval": "0.3.0-rc.1",
+    "@types/node": "^24",
+    "typescript": "~5.9.3"
   },
   "dependencies": {
-    "qrcode": "^1.5.4",
-    "qrcode-terminal": "0.12.0"
+    "@deepseek-ai/satori-element": "~4.0.1",
+    "@deepseek-ai/schemastery": "~3.20.0",
+    "silk-wasm": "^3.7.1"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "inject": [
-        "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar"
-      ],
-      "platform": "web"
     }
   },
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json",
-    "build": "tsc && tsc -p tsconfig.client.build.json && tsdown"
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "npm run build && node --test test/im-*.test.mjs"
   }
 }

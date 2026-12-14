@@ -1,14 +1,16 @@
+import { installApprovals } from './src/im/approval.js'
 import type { Context } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-credentials'
-import type {} from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/dsh-user-approval'
-import type {} from '@deepseek-ai/dsh-user-questions'
-import { applyWeixin, type Config } from './src/plugin.js'
+import { channelOptions, weixinPlatform, type ChannelOptions } from './src/im/platform.js'
+import { importAccounts } from './src/im/migrate.js'
 
-export const name = 'dsh-weixin'
-export const inject = ['agents', 'credentials', 'agentDefaultModel', 'llm', 'systemPrompt', 'tools', 'approval', 'userQuestions']
+export const name = 'im-connector-weixin'
+export const inject = ['imConnector', 'credentials', 'im']
+export const Config = channelOptions
 
-export function apply(ctx: Context, config?: Config): void {
-  applyWeixin(ctx, config)
+export async function apply(ctx: Context, config: ChannelOptions = {}): Promise<void> {
+  const profile = ctx.get('profileContext') as { dir?: string } | undefined
+  if (!profile?.dir) throw new Error('Weixin requires a DSH profile directory.')
+  ctx.effect(() => ctx.imConnector.registerPlatform(weixinPlatform(profile.dir!, config)), 'imConnector.registerPlatform(weixin)')
+  installApprovals(ctx)
+  await importAccounts(ctx, profile.dir)
 }
