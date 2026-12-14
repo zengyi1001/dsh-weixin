@@ -37,17 +37,18 @@
   ],
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-http": "~1.6.1",
     "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
     "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-http": "1.6.1",
     "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
     "@deepseek-ai/cordis-plugin-im-markdown": "^4.0.1",
     "@deepseek-ai/dsh-credentials": "0.3.0-rc.1",
     "@deepseek-ai/dsh-im": "0.3.0-rc.1",
     "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-user-approval": "0.3.0-rc.1",
     "@types/node": "^24",
     "typescript": "~5.9.3"
   },

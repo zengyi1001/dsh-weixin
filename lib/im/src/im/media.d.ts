@@ -40,7 +40,6 @@ export declare function sendWeixinMediaPayload(auth: Auth, ownerId: string, targ
     to: string;
     contextToken?: string;
     clientId?: string;
-    runId?: string;
 }, payload: WeixinMediaPayload, signal: AbortSignal, authorizeSend?: () => void): Promise<string>;
 /** Create a bot-scoped inbound media receiver with bounded quote reuse and CDN timeouts. */
 export declare function createMediaReceiver(options?: {

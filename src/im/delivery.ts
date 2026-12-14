@@ -1,38 +1,29 @@
 import type { Batch, Journal, Original } from './journal.js'
 import type { InboundMessage } from '../ilink.js'
 
-type Stage = 'busy' | 'idle' | 'interrupted'
 type Hooks = {
-  deliver(batch: Batch): Promise<void>
-  stage(id: string): Stage
-  busy?(): boolean
+  prepare(batch: Batch): Promise<{ batch: Batch; send(): Promise<void> }>
   warm?(messages: Original[]): void
   failed(error: unknown): void
   retry(error: unknown): void
 }
 
-/** Never hold the IM waterfall open waiting for another message or for an agent. */
+/** Persist and acknowledge inbound events without coupling delivery to agent state. */
 export class Delivery {
   private timer?: NodeJS.Timeout
-  private active = new Map<boolean, Promise<void>>()
+  private active?: Promise<void>
   private stopped = false
-  private blockedUntil = [0, 0]
+  private retryAt = 0
   constructor(
     private journal: Journal,
     private windowMs: number,
     private hooks: Hooks,
-    private windows: Parameters<Journal['take']>[3] = {},
+    private windows: Parameters<Journal['take']>[2] = {},
   ) {}
   accept(messages: InboundMessage[], cursor?: string) {
     if (this.stopped) return
     try {
-      const inserted = this.journal.accept(
-        messages,
-        cursor,
-        !!this.journal.waiting || this.active.has(false) || !!(this.windowMs && this.hooks.busy?.()),
-        Date.now(),
-        this.windowMs > 0,
-      )
+      const inserted = this.journal.accept(messages, cursor)
       this.hooks.warm?.(inserted)
       this.pump()
     } catch (error) {
@@ -48,66 +39,46 @@ export class Delivery {
   private schedule(ms: number) {
     if (this.stopped) return
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.pump(), ms)
+    this.timer = setTimeout(() => this.pump(), Math.max(0, ms))
   }
   private pump() {
     if (this.stopped) return
     clearTimeout(this.timer)
     try {
-      let delay = Infinity
-      for (const control of [true, false]) {
-        if (this.active.has(control)) continue
-        const blocked = this.blockedUntil[Number(control)] - Date.now()
-        if (blocked > 0) {
-          delay = Math.min(delay, blocked)
-          continue
-        }
-        const waiting = !control && this.journal.waiting
-        if (waiting) {
-          const stage = this.hooks.stage(waiting)
-          if (stage === 'busy') {
-            delay = Math.min(delay, 150)
-            continue
-          }
-          this.journal.finish(waiting, stage === 'interrupted')
-        }
-        if (!control && this.windowMs && this.journal.count && this.hooks.busy?.()) {
-          delay = Math.min(delay, 150)
-          continue
-        }
-        const batch = this.journal.take(control, this.windowMs, Date.now(), this.windows)
-        if (typeof batch === 'number') {
-          delay = Math.min(delay, batch)
-          continue
-        }
-        if (!batch) continue
-        const task = this.hooks
-          .deliver(batch)
-          .then(
-            () => {
-              this.journal.admitted(batch.id, !control && this.windowMs > 0)
-            },
-            (error) => {
-              if (this.stopped) return
-              this.hooks.retry(error)
-              this.blockedUntil[Number(control)] = Date.now() + 2000
-            },
-          )
-          .catch((error) => this.fail(error))
-          .finally(() => {
-            this.active.delete(control)
-            this.schedule(0)
-          })
-        this.active.set(control, task)
-      }
-      if (Number.isFinite(delay)) this.schedule(delay)
+      if (this.active) return
+      const wait = this.retryAt - Date.now()
+      if (wait > 0) return this.schedule(wait)
+      const result = this.journal.take(this.windowMs, Date.now(), this.windows)
+      if (typeof result === 'number') return this.schedule(result)
+      if (!result) return
+      this.active = this.dispatch(result)
+        .catch((error) => this.fail(error))
+        .finally(() => {
+          this.active = undefined
+          if (!this.stopped) this.schedule(0)
+        })
     } catch (error) {
       this.fail(error)
     }
   }
+  private async dispatch(candidate: Batch) {
+    const { batch, send } = await this.hooks.prepare(candidate)
+    if (this.stopped) return
+    this.journal.freeze(batch)
+    try {
+      await send()
+    } catch (error) {
+      if (this.stopped) return
+      this.hooks.retry(error)
+      this.retryAt = Date.now() + 2000
+      return
+    }
+    this.journal.admitted(batch.id)
+    this.retryAt = 0
+  }
   async stop() {
     this.stopped = true
     clearTimeout(this.timer)
-    await Promise.allSettled(this.active.values())
+    if (this.active) await Promise.allSettled([this.active])
   }
 }

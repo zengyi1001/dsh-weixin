@@ -21,7 +21,6 @@ export interface AttachmentTarget {
   to: string
   contextToken?: string
   clientId?: string
-  runId?: string
 }
 
 interface MediaRef {
@@ -382,7 +381,6 @@ export async function sendAttachment(
         message_type: 2,
         message_state: 2,
         ...(dest.contextToken ? { context_token: dest.contextToken } : {}),
-        ...(dest.runId ? { run_id: dest.runId } : {}),
         item_list: [mediaItem],
       },
     },

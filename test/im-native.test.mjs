@@ -37,6 +37,27 @@ test('native QR provisioning uses DSH notice and secret prompt', async t => {
   assert.equal(answers.length, 0)
 })
 
+test('invalid digits, user cancellation and aborted prompts never submit verification', async t => {
+  let queries = 0
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.pathname.endsWith('/get_bot_qrcode')) return Response.json({qrcode:'q', qrcode_img_content:'https://example.org/q'})
+    queries++
+    assert.equal(url.searchParams.has('verify_code'),false)
+    return Response.json({status:'need_verifycode'})
+  })
+  const platform = weixinPlatform('')
+  const ctrl = new AbortController()
+  const run = prompt => platform.provision({signal:ctrl.signal,notify(){},prompt})
+  await assert.rejects(run(async()=> '12345'),/六位/)
+  const cancelled = Object.assign(new Error('cancelled'),{name:'PromptRefused'})
+  await assert.rejects(run(async()=>{throw cancelled}),e=>e===cancelled)
+  await assert.rejects(run(async()=>{
+    ctrl.abort()
+    throw Object.assign(new Error('unsupported'),{name:'PromptRefused',code:'prompt'})
+  }),{name:'AbortError'})
+  assert.equal(queries,3)
+})
+
 test('credentials are owner-bound and the cursor survives restart', async t => {
   const platform = weixinPlatform(await temporary(t))
   assert.throws(() => platform.adapterConfig({...bot, owner: 'other'}, {}, bot.secret))
@@ -84,7 +105,7 @@ test('real Satori lifecycle, inbound deduplication and targeted reply', { timeou
     }
     return new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(opts.signal.reason), {once:true}))
   })
-  const config = platform.adapterConfig(bot, {}, bot.secret)
+  const config = platform.adapterConfig(bot, {debounceMs: 80}, bot.secret)
   await ctx.plugin(platform.adapter, config)
   await downloaded.promise
   assert.equal(incoming.length, 0)
@@ -143,7 +164,7 @@ test('one-time migration preserves disabled accounts and uses one owner per disp
   assert.equal(JSON.parse(bots[0].secret).cursor,'last')
 })
 
-test('Cordis registers the connector and routes only local Weixin commands before dispatch', async t => {
+test('Cordis registers the connector and leaves every command to DSH', async t => {
   const ctx = new Context()
   const profile = await temporary(t)
   t.after(()=>ctx.fiber.dispose())
@@ -152,43 +173,44 @@ test('Cordis registers the connector and routes only local Weixin commands befor
   ctx.provide('imConnector',{registerPlatform(value){platform=value; return ()=>{platform=undefined}}})
   ctx.provide('credentials',{})
   ctx.provide('im',{})
+  const {default: Http}=await import('@deepseek-ai/cordis-plugin-http')
+  await ctx.plugin(Http).await()
+  const requests=[]
+  ctx.on('http/fetch', (url,init)=>{
+    requests.push(url.pathname)
+    if (url.pathname.includes('/msg/notify')) return Promise.resolve(Response.json({}))
+    return new Promise((_,reject)=>init.signal.addEventListener('abort',()=>reject(init.signal.reason),{once:true}))
+  },{global:true})
   await ctx.plugin(Satori)
   const plugin = await import('../lib/im/index.js')
   await ctx.plugin(plugin).await()
   assert.equal(platform.id,'weixin')
-  t.mock.method(globalThis,'fetch', async (url,opts) => {
-    if (url.pathname.includes('/msg/notify')) return Response.json({})
-    return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(opts.signal.reason),{once:true}))
-  })
   await ctx.plugin(platform.adapter,platform.adapterConfig(bot,{},bot.secret)).await()
+  assert.ok(requests.some(path=>path.includes('getupdates')),JSON.stringify(requests))
   const replies=[]
   const event = {message:{chat:{key:'weixin:bot|owner',bot:'weixin:bot',ref:{type:'direct',id:'owner'}},text:'/echo ping',time:Date.now(),
-    sender:{id:'owner'},referrer:{approvalText:true}},source:{writable:true},reply:async content=>replies.push(content.toString())}
+    sender:{id:'owner'},referrer:{plainText:true}},source:{writable:true},reply:async content=>replies.push(content.toString())}
   const dispatch = ()=>ctx.waterfall('im/message',event,()=>({by:'agent'}))
-  assert.equal((await dispatch()).by,'weixin-diagnostics')
-  assert.match(replies[0],/ping/)
-  event.message.text = '/approve 1111111111111111'
-  assert.equal((await dispatch()).by,'weixin-approval')
-  event.message.text = '你好'
-  assert.equal((await dispatch()).by,'agent')
-  event.message.chat.bot = 'qq:bot'
-  event.message.text = '/echo ping'
-  assert.equal((await dispatch()).by,'agent')
+  for (const text of ['/echo ping','/toggle-debug','/approve 1111111111111111','/status','/stop','/help','/clear','/new','你好']) {
+    event.message.text = text
+    assert.equal((await dispatch()).by,'agent')
+  }
+  assert.deepEqual(replies,[])
 })
 
-test('IM debounce defaults to 3500ms and can be disabled or overridden per bot',async t=>{
+test('IM debounce defaults to off and can be disabled or overridden per bot',async t=>{
   const {Config}=await import('../lib/im/index.js')
   const dir=await temporary(t)
   const defaults=weixinPlatform(dir).adapterConfig(bot,{},bot.secret)
-  assert.equal(defaults.debounceMs,3500)
-  assert.equal(defaults.errorNotices,false)
+  assert.equal(defaults.debounceMs,0)
+  assert.equal('errorNotices' in defaults,false)
   assert.deepEqual(defaults.mediaDownload,{timeoutMs:0,idleTimeoutMs:30000})
   const platform=weixinPlatform(dir,Config({debounceMs:2400,errorNotices:true}))
   assert.equal(platform.adapterConfig(bot,platform.options({}),bot.secret).debounceMs,2400)
   const configured=platform.adapterConfig(bot,platform.options({debounceMs:0,replyProgressMessages:false}),bot.secret)
   assert.equal(configured.debounceMs,0)
-  assert.equal(configured.progress,false)
-  assert.equal(configured.errorNotices,true)
+  assert.equal('progress' in configured,false)
+  assert.equal('errorNotices' in configured,false)
   const botConfigured=platform.adapterConfig({...bot,options:{debounceMs:0}},platform.options({}),bot.secret)
   assert.equal(botConfigured.debounceMs,0)
   const windows = {attachmentDebounceMs:4500,voiceDebounceMs:2500,maxDebounceMs:12000}
@@ -197,15 +219,15 @@ test('IM debounce defaults to 3500ms and can be disabled or overridden per bot',
   assert.throws(()=>Config({debounceMs:-1}))
 })
 
-test('prefetch runs during a busy turn and cannot block a stop command', { timeout: 3000 }, async t => {
+test('a native status command follows a preceding media download in FIFO order', { timeout: 3000 }, async t => {
   const { MediaPrefetch } = await import('../lib/im/src/im/prefetch.js')
   const { Journal } = await import('../lib/im/src/im/journal.js')
   const { Delivery } = await import('../lib/im/src/im/delivery.js')
   const journal = new Journal(':memory:', 'owner', 'bot')
   const gate = Promise.withResolvers()
+  const order = []
   const stopped = Promise.withResolvers()
   const finished = Promise.withResolvers()
-  let busy = true
   let downloads = 0
   const pool = new MediaPrefetch(async m => {
     if (m.item_list[0].type === 2) {
@@ -215,17 +237,16 @@ test('prefetch runs during a busy turn and cannot block a stop command', { timeo
     return [m.message_id]
   }, new AbortController().signal)
   const delivery = new Delivery(journal, 20, {
-    busy: () => busy,
-    stage: () => 'idle',
     warm: messages => pool.warm(messages),
     failed: assert.fail,
     retry: assert.fail,
-    deliver: async batch => {
+    prepare: async batch => ({batch,send:async()=> {
+      order.push(batch.id)
       const result = await pool.get(batch.originals[0])
       pool.release(batch.originals)
-      if (batch.control) stopped.resolve(result)
+      if (batch.id === 'stop') stopped.resolve(result)
       else finished.resolve(result)
-    },
+    }}),
   }, {attachmentDebounceMs: 20})
   t.after(async () => {
     gate.resolve()
@@ -237,10 +258,42 @@ test('prefetch runs during a busy turn and cannot block a stop command', { timeo
   delivery.accept([image, image, {...image, message_id:'other', from_user_id:'other'}])
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(downloads,1)
-  delivery.accept([{...image,message_id:'stop',item_list:[{type:1,text_item:{text:'/stop'}}]}])
-  assert.deepEqual(await stopped.promise,['stop'])
-  busy = false
+  await new Promise(resolve => setTimeout(resolve,40))
+  delivery.accept([{...image,message_id:'stop',item_list:[{type:1,text_item:{text:'/status'}}]}])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(order,['img'])
   gate.resolve()
+  assert.deepEqual(await stopped.promise,['stop'])
+  assert.deepEqual(order,['img','stop'])
   assert.deepEqual(await finished.promise,['img'])
   assert.equal(downloads,1)
+})
+
+test('default Satori intake preserves slash messages and absolute paths in poll order', {timeout:3000}, async t => {
+  const ctx = new Context()
+  const platform = weixinPlatform(await temporary(t))
+  t.after(()=>ctx.fiber.dispose())
+  await ctx.plugin(Satori)
+  const texts = ['A','/new','B','/tmp/report.md','C','/stop','D']
+  const received = []
+  const done = Promise.withResolvers()
+  ctx.on('satori/receive', s=>{
+    received.push(s.event.message.content.toString())
+    if (received.length === texts.length) done.resolve()
+  })
+  let first = true
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    if (url.pathname.includes('/msg/notify')) return Response.json({})
+    if (first) {
+      first=false
+      return Response.json({msgs:texts.map((text,i)=>({
+        message_id:String(i+1),from_user_id:'owner',context_token:'ctx',
+        item_list:[{type:1,text_item:{text}}],
+      }))})
+    }
+    return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(opts.signal.reason),{once:true}))
+  })
+  await ctx.plugin(platform.adapter,platform.adapterConfig(bot,{},bot.secret)).await()
+  await done.promise
+  assert.deepEqual(received,texts.map(text=>h('message',{},h.text(text)).toString()))
 })

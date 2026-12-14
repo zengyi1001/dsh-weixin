@@ -105,13 +105,13 @@ test('outbound SILK voice becomes a native voice item', async t => {
     fetch: async () => ({ data: new Uint8Array([1, 2, 3]), mime: 'audio/silk', name: 'voice.silk' }) }
   const prepared = await uploadWeixinMedia(auth, 'owner', new ResourceRef('audio', 'data:audio/silk;base64,AQID'), 'owner', ctx)
   const serverId = await sendWeixinMediaPayload(auth, 'owner', {
-    to: 'owner', contextToken: 'reply-token', clientId: 'client-one', runId: 'run-one',
+    to: 'owner', contextToken: 'reply-token', clientId: 'client-one',
   }, {
     type: 'media', key: prepared.key, kind: 'audio', name: prepared.extra.name,
     mime: prepared.extra.mime,
   }, new AbortController().signal)
   const fallbackId = await sendWeixinMediaPayload(auth, 'owner', {
-    to: 'owner', contextToken: 'reply-token', clientId: 'client-fallback', runId: 'run-two',
+    to: 'owner', contextToken: 'reply-token', clientId: 'client-fallback',
   }, {
     type: 'media', key: prepared.key, kind: 'audio', name: prepared.extra.name,
     mime: prepared.extra.mime,
@@ -121,12 +121,12 @@ test('outbound SILK voice becomes a native voice item', async t => {
   assert.equal(calls.length, 2)
   assert.equal(calls[0].context_token, 'reply-token')
   assert.equal(calls[0].client_id, 'client-one')
-  assert.equal(calls[0].run_id, 'run-one')
+  assert.equal(calls[0].run_id, undefined)
   assert.equal(calls[0].item_list.length, 1)
   assert.equal(calls[0].item_list[0].type, 3)
   assert.equal(calls[0].item_list[0].voice_item.encode_type, 6)
   assert.equal(calls[1].client_id, 'client-fallback')
-  assert.equal(calls[1].run_id, 'run-two')
+  assert.equal(calls[1].run_id, undefined)
 })
 
 test('inbound SILK is decoded to WAV and falls back to raw SILK when decoding fails', async t => {

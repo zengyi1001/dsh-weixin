@@ -4,6 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { h, type Element } from '@deepseek-ai/satori-element'
 import {
   Adapter,
+  toText,
   PlatformError,
   type ChatRef,
   type InboundMessage,
@@ -24,7 +25,7 @@ import { Delivery } from './delivery.js'
 import { installActivity } from './activity.js'
 import { installResources, type ResourceRewriter } from './resources.js'
 import { resolveQuote } from './text.js'
-import type { ImMessageKey, ImChatKey } from '@deepseek-ai/dsh-im'
+import type { ImMessageKey } from '@deepseek-ai/dsh-im'
 import {
   weixinMediaMode,
   uploadWeixinMedia,
@@ -35,7 +36,7 @@ import {
 } from './media.js'
 import { ExpiredCredentialError, getUpdates, notifyLifecycle, sendText, type Auth } from '../ilink.js'
 
-export const DEFAULT_DEBOUNCE_MS = 3500
+export const DEFAULT_DEBOUNCE_MS = 0
 
 /** Configuration passed by the Weixin account connector. */
 export interface WeixinConfig extends Auth {
@@ -43,14 +44,12 @@ export interface WeixinConfig extends Auth {
   botId: string
   /** Only this user may create inbound chats or receive outbound messages. */
   ownerId: string
-  progress?: boolean
   resourceDir?: string
   journalPath?: string
   debounceMs?: number
   attachmentDebounceMs?: number
   voiceDebounceMs?: number
   maxDebounceMs?: number
-  errorNotices?: boolean
   mediaDownload?: { timeoutMs: number; idleTimeoutMs: number }
   replies?: [string, string][]
   cursor?: string
@@ -61,6 +60,17 @@ function sourceText(message: Original) {
     .map((i) => i.text_item?.text ?? i.voice_item?.text ?? i.file_item?.file_name ?? '')
     .filter(Boolean)
     .join('\n')
+}
+
+class OversizeInput extends Error {}
+
+// rc.1 stores both structured content and flat text. Reserve room for its
+// chat/source metadata plus the 512-byte delivery envelope.
+function fitsIntake(message: InboundMessage, limit: number) {
+  const text = toText(message.content)
+  const command = text.trimStart().startsWith('/') ? { rawInput: text } : undefined
+  const bytes = Buffer.byteLength(JSON.stringify({ ...message, text, command }))
+  return bytes + 1024 + 512 <= limit
 }
 
 /** Weixin iLink adapter. It deliberately exposes only the account owner's direct chat. */
@@ -75,11 +85,9 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
   private prefetch?: MediaPrefetch
   private abort?: AbortController
   private polling?: Promise<void>
-  private readonly contextTokens = new Map<string, string>()
 
   constructor(ctx: Context, config: WeixinConfig) {
     super(ctx, config, { id: `weixin:${config.botId}`, platform: 'weixin' })
-    this.contextTokens = new Map(config.replies)
     this.selfId = config.botId
     this.user = { id: config.botId, name: 'Weixin bot', isBot: true }
   }
@@ -105,8 +113,13 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
       throw new PlatformError('invalid', '微信机器人不在线', { published: 'no' })
     const part = payload as WeixinMediaPayload
     const ref = (target.referrer as { messageId?: string } | undefined)?.messageId
-    const token = ref ? this.contextTokens.get(ref) : Array.from(this.contextTokens.values()).at(-1)
-    if (!token) throw new PlatformError('invalid', '请先在微信向机器人发送消息。', { published: 'no' })
+    const token = this.journal?.replyToken(ref)
+    if (!token)
+      throw new PlatformError(
+        'invalid',
+        ref ? '原消息的微信回复上下文已过期或不可用，请在微信重新发起请求。' : '请先在微信向机器人发送消息。',
+        { published: 'no' },
+      )
     const signal = AbortSignal.any(
       [this.abort?.signal, ctx.options.signal].filter((s): s is AbortSignal => !!s),
     )
@@ -129,7 +142,6 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
           to: target.chat.id,
           contextToken: token,
           clientId,
-          runId: this.activity?.getRunId(target.chat.id),
         },
         part,
         signal,
@@ -139,7 +151,6 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
       if (!part.text?.trim()) throw new PlatformError('invalid', '微信消息不能为空', { published: 'no' })
       id = await sendText(this.config, target.chat.id, part.text, token, signal, {
         clientId,
-        runId: this.activity?.getRunId(target.chat.id),
       })
     }
     return { id, kind: part.type === 'media' ? part.kind : 'text', time: Date.now() }
@@ -171,9 +182,9 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
       this.config.ownerId,
       this.config.botId,
       this.config.cursor,
+      this.ctx.get('im')?.config?.retentionMs,
+      this.config.replies,
     ))
-    for (const [id, token] of journal.replies()) this.contextTokens.set(id, token)
-    while (this.contextTokens.size > 128) this.contextTokens.delete(this.contextTokens.keys().next().value!)
     const controller = (this.abort = new AbortController())
     const prefetch = (this.prefetch = new MediaPrefetch(
       createMediaReceiver(this.config.mediaDownload),
@@ -185,37 +196,16 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
       this.config.debounceMs ?? DEFAULT_DEBOUNCE_MS,
       {
         warm: (messages) => prefetch.warm(messages),
-        busy: () => {
-          const im = this.ctx.get('im')
-          const chat = (this.id + '|' + this.config.ownerId) as ImChatKey
-          return !!im?.sessions
-            ?.list({ owner: 'dispatcher', chat })
-            .some(
-              (s) => im.activity.running(s.sessionId) || im.agentHost.live(s.sessionId)?.status === 'running',
-            )
-        },
-        stage: (id) => {
-          const im = this.ctx.get('im')
-          if (!im?.store) return 'idle'
-          const state = im.store.state((this.id + '|' + id) as ImMessageKey)
-          if (state?.dispatch === 'pending') return 'busy'
-          if (state?.outcome?.kind !== 'handled') return 'interrupted'
-          for (const session of state.outcome.sessions ?? []) {
-            if (im.agentHost.live(session)?.status === 'running' || im.activity.running(session))
-              return 'busy'
-            if (!im.agentHost.live(session) || im.activity.current(session)?.status === 'cancelled')
-              return 'interrupted'
-          }
-          return 'idle'
-        },
-        deliver: async (batch) => {
-          await this.deliverBatch(batch, controller.signal, prefetch)
-          prefetch.release(batch.originals)
-        },
-        failed: () => {
+        prepare: (batch) => this.prepareBatch(batch, controller.signal, prefetch),
+        failed: (error) => {
+          if (controller.signal.aborted) return
           controller.abort()
           this.activity?.dispose()
-          this.offline(new Error('微信收件记录保存失败，已停止接收。请检查本地存储后重新启用。'))
+          this.offline(
+            error instanceof OversizeInput
+              ? error
+              : new Error('微信消息准备或保存失败，已停止接收。请检查本地存储后重新启用。'),
+          )
           queueMicrotask(() => {
             if (this.abort === controller) void this.disconnect()
           })
@@ -225,14 +215,7 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
       this.config,
     )
     if (this.config.resourceDir) this.rewrite = installResources(this, this.config.resourceDir, journal)
-    this.activity = installActivity(
-      this.ctx,
-      this.id,
-      this.config,
-      (id) => this.contextTokens.get(id),
-      this.config.progress,
-      this.config.errorNotices,
-    )
+    this.activity = installActivity(this.ctx, this.id, this.config, (id) => journal.replyToken(id))
     void notifyLifecycle(this.config, true, this.abort.signal).catch(() => {})
     this.online()
     this.delivery.accept([])
@@ -268,14 +251,15 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
     }
   }
 
-  private async deliverBatch({ id, originals }: Batch, signal: AbortSignal, prefetch: MediaPrefetch) {
+  private async prepareBatch({ originals, frozen }: Batch, signal: AbortSignal, prefetch: MediaPrefetch) {
     const im = this.ctx.get('im')
-    if (im?.store?.event(this.id + '|' + id)) return
     const chat: ChatRef = { id: this.config.ownerId, type: 'direct' }
     prefetch.warm(originals)
+    const limit = im?.config?.maxInputBytes ?? 262144
     const parts: Element[] = []
+    let accepted: { batch: Batch; inbound: InboundMessage } | undefined
     let quote: ReturnType<typeof resolveQuote>
-    for (const message of originals) {
+    for (const [index, message] of originals.entries()) {
       signal.throwIfAborted()
       if (parts.length) parts.push(h.text('\n'))
       quote = resolveQuote(message.item_list ?? [], (originalId) => {
@@ -300,40 +284,54 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
             )
           : elements
       parts.push(...prepared)
+      if (frozen && index + 1 < originals.length) continue
+      const prefix = originals.slice(0, index + 1)
+      const last = message
+      const id = message.message_id
+      const single = prefix.length === 1
+      const inbound: InboundMessage = {
+        id,
+        chat,
+        aliases: prefix.slice(0, -1).map((m) => m.message_id),
+        sender: { id: this.config.ownerId, role: 'owner' },
+        content: h('message', {}, ...parts) as Element<'message'>,
+        mentions: { self: false, all: false, users: [] },
+        time:
+          Number.isSafeInteger(last.create_time_ms) && last.create_time_ms! > 0
+            ? last.create_time_ms!
+            : Date.now(),
+        ...(single && quote
+          ? {
+              quote: {
+                id: quote.id || 'inline-' + id,
+                content: h('message', {}, h.text(quote.text)) as Element<'message'>,
+              },
+            }
+          : {}),
+        referrer: {
+          messageId: id,
+          ...(single ? {} : { sources: prefix.map((m) => [m.message_id, sourceText(m).slice(0, 512)]) }),
+        },
+      }
+      if (!fitsIntake(inbound, limit)) break
+      accepted = { batch: { id, originals: prefix, frozen }, inbound }
     }
     signal.throwIfAborted()
-    const last = originals.at(-1)!
-    const single = originals.length === 1
-    const inbound: InboundMessage = {
-      id,
-      chat,
-      aliases: originals.slice(0, -1).map((m) => m.message_id),
-      sender: { id: this.config.ownerId, role: 'owner' },
-      content: h('message', {}, ...parts) as Element<'message'>,
-      mentions: { self: false, all: false, users: [] },
-      time:
-        Number.isSafeInteger(last.create_time_ms) && last.create_time_ms! > 0
-          ? last.create_time_ms!
-          : Date.now(),
-      ...(single && quote
-        ? {
-            quote: {
-              id: quote.id || 'inline-' + id,
-              content: h('message', {}, h.text(quote.text)) as Element<'message'>,
-            },
-          }
-        : {}),
-      referrer: {
-        messageId: id,
-        ...(single ? {} : { sources: originals.map((m) => [m.message_id, sourceText(m).slice(0, 512)]) }),
-        approvalText: single && last.item_list?.length === 1 && last.item_list[0]?.type === 1 && !quote,
+    if (!accepted)
+      throw new OversizeInput(
+        '微信消息超过 DSH 接收预算，已保留原消息并暂停接收。请调高 IM 的 maxInputBytes 后重启。',
+      )
+    const { batch, inbound } = accepted
+    return {
+      batch,
+      send: async () => {
+        signal.throwIfAborted()
+        await this.receive(
+          this.session({ type: 'message', id: batch.id, timestamp: inbound.time, message: inbound }),
+        )
+        prefetch.release(batch.originals)
       },
     }
-    this.contextTokens.delete(id)
-    this.contextTokens.set(id, last.context_token)
-    if (this.contextTokens.size > 128) this.contextTokens.delete(this.contextTokens.keys().next().value!)
-    await this.receive(this.session({ type: 'message', id, timestamp: inbound.time, message: inbound }))
-    if (im?.store && !im.store.event(this.id + '|' + id)) throw new Error('No durable IM receipt')
   }
 
   private async poll(signal: AbortSignal, journal: Journal, delivery: Delivery): Promise<void> {

@@ -18,240 +18,255 @@ function msg(id, text = id) {
   }
 }
 function temp(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'wx-queue-'))
+  const dir = mkdtempSync(join(tmpdir(), 'wx-journal-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return join(dir, 'inbox.sqlite')
 }
-const ids = (batch) => batch.originals.map((m) => m.message_id)
+function take(j, ...args) {
+  const batch = j.take(...args)
+  if (batch && typeof batch === 'object') j.freeze(batch)
+  return batch
+}
+const ids = (b) => b.originals.map((m) => m.message_id)
 async function until(ready) {
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 200; i++) {
     if (ready()) return
     await sleep(10)
   }
   assert.fail('timeout')
 }
 
-test('image burst renews from last image, caption flushes, IDs survive, isolated command splits', (t) => {
-  const j = new Journal(':memory:', 'owner', 'bot')
-  t.after(() => j.close())
-  j.accept([msg('1', null)], 'one', false, 1000)
-  j.accept([msg('2', null)], 'two', false, 1600)
-  assert.equal(j.take(false, 1000, 2000), 5600)
-  j.accept([msg('3', '描述'), msg('4', '/echo hi'), msg('5')], 'three', false, 2100)
-  assert.deepEqual(ids(j.take(false, 1000, 3100)), ['1', '2', '3'])
-  j.admitted('3', false)
-  assert.deepEqual(ids(j.take(false, 1000)), ['4'])
-  j.admitted('4', false)
-  assert.deepEqual(ids(j.take(false, 1000)), ['5'])
-})
-
-test('text, attachments and voice reset their own debounce; max wait bounds the first message', (t) => {
-  const j = new Journal(':memory:', 'owner', 'bot')
-  t.after(() => j.close())
-  const attachment = (id, type = 4) => ({ ...msg(id), item_list: [{ type, file_item: { file_name: id } }] })
-  const voice = (id) => ({ ...msg(id), item_list: [{ type: 3, voice_item: {} }] })
-  j.accept([msg('t1')], undefined, false, 1000)
-  const overrides = { attachmentDebounceMs: 4000, voiceDebounceMs: 2000, maxDebounceMs: 15000 }
-  assert.equal(j.take(false, 800, 1700, overrides), 100)
-  j.accept([msg('t2')], undefined, false, 1750)
-  assert.equal(j.take(false, 800, 2000, overrides), 550)
-  assert.deepEqual(ids(j.take(false, 800, 3000, overrides)), ['t1', 't2'])
-  j.admitted('t2', false)
-  j.accept([attachment('a1')], undefined, false, 3000)
-  assert.equal(j.take(false, 800, 5000, overrides), 2000)
-  j.accept([voice('v1')], undefined, false, 6000)
-  assert.equal(j.take(false, 800, 7000, overrides), 1000)
-  j.accept([attachment('a2')], undefined, false, 8000)
-  assert.deepEqual(ids(j.take(false, 800, 10000, overrides)), ['a1', 'v1'])
-  j.admitted('v1', false)
-  assert.deepEqual(ids(j.take(false, 800, 10000, { maxDebounceMs: 1500 })), ['a2'])
-})
-
-test('default debounce windows are 3500ms for text, 6000ms for attachments, 3000ms for voice, capped at 15000ms', (t) => {
-  const j = new Journal(':memory:', 'owner', 'bot')
-  t.after(() => j.close())
-  const attachment = (id) => ({ ...msg(id), item_list: [{ type: 4, file_item: { file_name: id } }] })
-  const voice = (id) => ({ ...msg(id), item_list: [{ type: 3, voice_item: {} }] })
-
-  j.accept([msg('text')], undefined, false, 1000)
-  assert.equal(j.take(false, 3500, 4499), 1)
-  assert.deepEqual(ids(j.take(false, 3500, 4500)), ['text'])
-  j.admitted('text', false)
-
-  j.accept([attachment('file1')], undefined, false, 10000)
-  j.accept([attachment('file2')], undefined, false, 15000)
-  j.accept([attachment('file3')], undefined, false, 20000)
-  j.accept([attachment('file4')], undefined, false, 24000)
-  assert.equal(j.take(false, 3500, 24999), 1)
-  assert.deepEqual(ids(j.take(false, 3500, 25000)), ['file1', 'file2', 'file3', 'file4'])
-  j.admitted('file4', false)
-
-  j.accept([voice('voice')], undefined, false, 20000)
-  assert.equal(j.take(false, 3500, 22999), 1)
-  assert.deepEqual(ids(j.take(false, 3500, 23000)), ['voice'])
-})
-
-test('accept returns newly inserted originals and pending excludes frozen work', (t) => {
+test('accept persists originals and cursor atomically, de-duplicates IDs, pending excludes frozen work', (t) => {
   const j = new Journal(':memory:', 'owner', 'bot')
   t.after(() => j.close())
   assert.deepEqual(
-    j.accept([msg('a'), msg('b')], undefined, false, 1000).map((m) => m.message_id),
+    j.accept([msg('a'), msg('b')], 'one', 1000).map((m) => m.message_id),
     ['a', 'b'],
   )
   assert.deepEqual(
-    j.accept([msg('a'), msg('c')], undefined, false, 1100).map((m) => m.message_id),
+    j.accept([msg('a'), msg('c')], 'two', 1100).map((m) => m.message_id),
     ['c'],
   )
+  assert.equal(j.cursor, 'two')
   assert.deepEqual(
     j.pending(1).map((m) => m.message_id),
     ['a'],
   )
-  j.take(false, 0)
-  assert.deepEqual(
-    j.pending().map((m) => m.message_id),
-    ['b', 'c'],
-  )
+  const b = take(j, 200, 1300)
+  assert.deepEqual(ids(b), ['a', 'b', 'c'])
+  assert.deepEqual(j.pending(), [])
 })
 
-test('disabled batching preserves individual messages and rejects group and non-owner input', (t) => {
+test('debounce accepts per-kind windows and zero disables it', (t) => {
   const j = new Journal(':memory:', 'owner', 'bot')
   t.after(() => j.close())
-  j.accept(
-    [
-      { ...msg('x'), group_id: 'g' },
-      { ...msg('z'), from_user_id: 'stranger' },
-      msg('1', null),
-      msg('1'),
-      msg('2'),
-    ],
-    'two',
-    true,
-  )
-  assert.equal(j.count, 2)
-  assert.deepEqual(ids(j.take(false, 0)), ['1'])
-  j.admitted('1', false)
-  assert.deepEqual(ids(j.take(false, 0)), ['2'])
+  j.accept([msg('a', null)], undefined, 1000)
+  assert.equal(take(j, 800, 5000), 2000)
+  assert.deepEqual(ids(take(j, 0, 5000)), ['a'])
 })
 
-test('frozen membership survives restart, admitted turn is never replayed, journal scoped to bot and owner', (t) => {
+test('slash commands are standalone FIFO boundaries and absolute paths are ordinary text', (t) => {
+  const j = new Journal(':memory:', 'owner', 'bot')
+  t.after(() => j.close())
+  j.accept([msg('a'), msg('b', '/new B'), msg('c', '/tmp/path'), msg('d')], undefined, 1000)
+  assert.deepEqual(ids(take(j, 500, 1000)), ['a'])
+  j.admitted('a')
+  assert.deepEqual(ids(take(j, 500, 1600)), ['b'])
+  j.admitted('b')
+  assert.deepEqual(ids(take(j, 500, 2000)), ['c', 'd'])
+})
+
+test('frozen group is stable across restart and duplicate delivery does not replay completed IDs', (t) => {
   const path = temp(t)
   let j = new Journal(path, 'owner', 'bot', 'old')
-  j.accept([msg('a'), msg('b')], 'new', true)
-  assert.deepEqual(ids(j.take(false, 1000, Date.now() + 10000)), ['a', 'b'])
+  j.accept([msg('a'), msg('b')], 'new', 1000)
+  assert.deepEqual(ids(take(j, 100, 1100)), ['a', 'b'])
   j.close()
   assert.equal(statSync(path).mode & 0o777, 0o600)
-  assert.throws(() => new Journal(path, 'other', 'bot'))
   j = new Journal(path, 'owner', 'bot')
   assert.equal(j.cursor, 'new')
-  j.accept([msg('b'), msg('c')], 'last', true)
-  assert.deepEqual(ids(j.take(false, 1000, Date.now() + 10000)), ['a', 'b'])
-  j.admitted('b', true)
-  j.close()
-  j = new Journal(path, 'owner', 'bot')
-  assert.equal(j.waiting, 'b')
-  j.finish('b', true)
-  j.accept([msg('b')], 'next', false)
-  assert.deepEqual(ids(j.take(false, 1000, Date.now() + 10000)), ['c'])
+  assert.deepEqual(ids(take(j, 0, 5000)), ['a', 'b'])
+  j.admitted('b')
+  j.accept([msg('a'), msg('b'), msg('c')], 'last', 6000)
+  assert.deepEqual(ids(take(j, 0, 6000)), ['c'])
   j.close()
   const db = new DatabaseSync(path, { readOnly: true })
-  assert.equal(
-    db.prepare("SELECT count(*) n FROM inbox WHERE state='interrupted' AND payload IS NULL").get().n,
-    1,
-  )
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM inbox WHERE state='done'").get().n), 2)
   db.close()
 })
 
-test('a checkpoint write failure rolls back originals and stops the queue', async (t) => {
-  const path = temp(t)
-  const j = new Journal(path, 'owner', 'bot', 'before')
-  const db = new DatabaseSync(path)
-  db.exec("CREATE TRIGGER broken BEFORE UPDATE ON checkpoint BEGIN SELECT RAISE(ABORT,'disk full'); END")
-  db.close()
-  let failure
-  const q = new Delivery(j, 100, {
-    failed: (e) => {
-      failure = e
-    },
-    deliver: async () => assert.fail(),
-    retry: assert.fail,
-    stage: () => 'idle',
-  })
-  q.accept([msg('a')], 'after')
-  assert.match(failure.message, /disk full/)
-  assert.equal(j.cursor, 'before')
-  assert.equal(j.count, 0)
-  await q.stop()
-  j.close()
-})
-
-test('in-flight IM turn holds and merges follow-ups while approval and stop bypass it', async (t) => {
+test('delivery invokes warm and retries the same frozen batch without waiting on agent status', async (t) => {
   const j = new Journal(':memory:', 'owner', 'bot')
-  let busy = true
-  const delivered = []
-  const q = new Delivery(j, 100, {
-    stage: (id) => (id === 'a' && busy ? 'busy' : 'idle'),
+  const seen = []
+  let attempts = 0
+  const q = new Delivery(j, 15, {
+    warm: (ms) => seen.push(...ms.map((m) => m.message_id)),
+    prepare: async (b) => ({
+      batch: b,
+      send: async () => {
+        attempts++
+        if (attempts === 1) {
+          assert.deepEqual(ids(b), ['a', 'b'])
+          throw Error('transient')
+        }
+        seen.push(ids(b).join(','))
+      },
+    }),
     failed: assert.fail,
-    retry: assert.fail,
-    deliver: async (b) => {
-      delivered.push(ids(b))
-    },
+    retry: () => {},
   })
   t.after(async () => {
     await q.stop()
     j.close()
   })
-  q.accept([msg('a')], 'a')
-  await until(() => j.waiting === 'a')
-  q.accept([msg('b'), msg('c'), msg('d', '/approve abc'), msg('e'), msg('f'), msg('g', '/stop')], 'g')
-  await until(() => delivered.length === 3)
-  assert.deepEqual(delivered, [['a'], ['d'], ['g']])
-  busy = false
-  await until(() => j.count === 0)
-  assert.deepEqual(delivered.slice(3), [
-    ['b', 'c'],
-    ['e', 'f'],
-  ])
+  q.accept([msg('a'), msg('b')], 'c')
+  await until(() => attempts === 2 && j.count === 0)
+  assert.deepEqual(seen, ['a', 'b', 'a,b'])
 })
 
-test('unrelated running host turn holds incoming messages, shutdown preserves pending image', async (t) => {
+test('old journal columns remain readable', (t) => {
   const path = temp(t)
+  const db = new DatabaseSync(path)
+  db.exec(
+    "CREATE TABLE checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT, bot TEXT, cursor TEXT, burst INTEGER); INSERT INTO checkpoint VALUES(1,'owner','bot','kept',4); CREATE TABLE inbox (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, payload TEXT, kind TEXT, arrived INTEGER, groupId TEXT, burst INTEGER, state TEXT); CREATE TABLE resources (id TEXT PRIMARY KEY, size INTEGER, mime TEXT, expiresAt INTEGER, digest TEXT); CREATE TABLE replies (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, token TEXT); INSERT INTO replies VALUES(1,'old','old-token');",
+  )
+  db.close()
   const j = new Journal(path, 'owner', 'bot')
-  const q = new Delivery(j, 1000, {
-    stage: () => 'idle',
-    busy: () => true,
+  t.after(() => j.close())
+  assert.equal(j.cursor, 'kept')
+  assert.equal(j.replyToken('old'), 'old-token')
+})
+
+test('zero disables merging even for text, voice and media from a single poll', (t) => {
+  const j = new Journal(':memory:', 'owner', 'bot')
+  t.after(() => j.close())
+  j.accept([msg('a'), msg('b'), msg('c', null), { ...msg('d'), item_list: [{ type: 3 }] }], 'new', 1000)
+  for (const id of ['a', 'b', 'c', 'd']) {
+    assert.deepEqual(ids(take(j, 0, 1000)), [id])
+    j.admitted(id)
+  }
+})
+
+test('restart during debounce preserves elapsed time, originals and cursor', (t) => {
+  const path = temp(t)
+  let j = new Journal(path, 'owner', 'bot')
+  j.accept([msg('a', null)], 'one', 1000)
+  assert.equal(take(j, 3500, 2000), 5000)
+  j.close()
+  j = new Journal(path, 'owner', 'bot')
+  t.after(() => j.close())
+  assert.equal(j.cursor, 'one')
+  assert.equal(take(j, 3500, 3000), 4000)
+  j.accept([msg('a', null), msg('b')], 'two', 4000)
+  assert.equal(take(j, 3500, 4100), 3400)
+  assert.deepEqual(ids(take(j, 3500, 7500)), ['a', 'b'])
+})
+
+test('failed checkpoint rolls back the whole poll', (t) => {
+  const path = temp(t),
+    j = new Journal(path, 'owner', 'bot', 'old')
+  t.after(() => j.close())
+  const db = new DatabaseSync(path)
+  db.exec("CREATE TRIGGER fail BEFORE UPDATE ON checkpoint BEGIN SELECT RAISE(ABORT,'storage failure'); END;")
+  db.close()
+  assert.throws(() => j.accept([msg('a')], 'new'), /storage failure/)
+  assert.equal(j.count, 0)
+  assert.equal(j.cursor, 'old')
+})
+
+test('slash boundaries remain FIFO while an earlier delivery is blocked', async (t) => {
+  const j = new Journal(':memory:', 'owner', 'bot'),
+    seen = []
+  const gate = Promise.withResolvers()
+  const q = new Delivery(j, 10, {
+    prepare: async (b) => ({
+      batch: b,
+      send: async () => {
+        seen.push(ids(b))
+        if (b.id === 'a') await gate.promise
+      },
+    }),
     failed: assert.fail,
     retry: assert.fail,
-    deliver: async () => assert.fail(),
   })
-  q.accept([msg('a', null), msg('b')], 'b')
-  await q.stop()
+  t.after(async () => {
+    gate.resolve()
+    await q.stop()
+    j.close()
+  })
+  q.accept([msg('a')])
+  await until(() => seen.length === 1)
+  q.accept([msg('b'), msg('stop', '/stop'), msg('c')])
+  await sleep(30)
+  assert.deepEqual(seen, [['a']])
+  gate.resolve()
+  await until(() => j.count === 0)
+  assert.deepEqual(seen.slice(1), [['b'], ['stop'], ['c']])
+})
+
+test('continuous input respects the maximum window and voice uses its own delay', (t) => {
+  const j = new Journal(':memory:', 'owner', 'bot')
+  t.after(() => j.close())
+  j.accept([{ ...msg('a'), item_list: [{ type: 3 }] }], undefined, 1000)
+  assert.equal(take(j, 3500, 1000), 3000)
+  j.accept([msg('b')], undefined, 3000)
+  assert.deepEqual(ids(take(j, 3500, 4000, { maxDebounceMs: 3000 })), ['a', 'b'])
+})
+
+test('journal rejects other senders, groups and reopening with a different identity', (t) => {
+  const path = temp(t)
+  const j = new Journal(path, 'owner', 'bot')
+  j.accept([{ ...msg('a'), from_user_id: 'other' }, { ...msg('b'), group_id: 'room' }, msg('c')])
+  assert.deepEqual(ids(take(j, 0)), ['c'])
   j.close()
-  const resumed = new Journal(path, 'owner', 'bot')
-  assert.deepEqual(ids(resumed.take(false, 1000, Date.now() + 10000)), ['a', 'b'])
-  resumed.close()
+  assert.throws(() => new Journal(path, 'other', 'bot'), /不匹配/)
+  assert.throws(() => new Journal(path, 'owner', 'other'), /不匹配/)
 })
 
-test('attachments obey disabled mode, last-message quiet time and the absolute deadline', (t) => {
-  const j = new Journal(':memory:', 'owner', 'bot')
-  t.after(() => j.close())
-  j.accept([msg('off', null)], undefined, false, 1000)
-  assert.deepEqual(ids(j.take(false, 0, 1000)), ['off'])
-  j.admitted('off', false)
-  j.accept([msg('photo', null)], undefined, false, 2000)
-  j.accept([msg('caption')], undefined, false, 5100)
-  assert.equal(j.take(false, 1200, 5200), 1100)
-  assert.deepEqual(ids(j.take(false, 1200, 6300)), ['photo', 'caption'])
-  j.admitted('caption', false)
-  for (let i = 0; i < 6; i++) j.accept([msg(String(i), null)], undefined, false, 10000 + i * 3000)
-  assert.deepEqual(ids(j.take(false, 1200, 25000)), ['0', '1', '2', '3', '4'])
+test('legacy waiting events stay admitted and legacy controls remain queued in FIFO order', (t) => {
+  const path = temp(t)
+  const j = new Journal(path, 'owner', 'bot')
+  j.accept([msg('a'), msg('b', '/stop')])
+  j.close()
+  const db = new DatabaseSync(path)
+  db.exec("UPDATE inbox SET state='waiting' WHERE id='a'; UPDATE inbox SET kind='control' WHERE id='b'")
+  db.close()
+  const reopened = new Journal(path, 'owner', 'bot')
+  t.after(() => reopened.close())
+  assert.deepEqual(ids(reopened.take(0)), ['b'])
 })
 
-test('busy follow-ups stay together until the cap, including a caption just after idle', (t) => {
-  const j = new Journal(':memory:', 'owner', 'bot')
+test('reply lookup survives restart and expires by age, not traffic', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 })
+  const path = temp(t)
+  let j = new Journal(path, 'owner', 'bot', '', 60000, [['legacy', 'old']])
+  j.accept(Array.from({ length: 129 }, (_, i) => msg(String(i + 1))))
+  while (j.count) j.admitted(take(j, 0).id)
+  j.close()
+  j = new Journal(path, 'owner', 'bot', '', 60000)
   t.after(() => j.close())
-  j.accept([msg('a')], undefined, true, 0)
-  j.accept([msg('b', null)], undefined, true, 10000)
-  j.accept([msg('c')], undefined, false, 13000)
-  j.accept([msg('d')], undefined, false, 15000)
-  assert.deepEqual(ids(j.take(false, 1200, 15000)), ['a', 'b', 'c'])
+  assert.equal(j.replyToken('legacy'), 'old')
+  assert.equal(j.replyToken('1'), 'ctx1')
+  assert.equal(j.replyToken(), 'ctx129')
+  t.mock.timers.tick(60000)
+  assert.equal(j.replyToken('1'), undefined)
+  assert.equal(j.replyToken(), undefined)
+})
+
+test('size-selected prefix survives restart and leaves the suffix queued', (t) => {
+  const path = temp(t)
+  let j = new Journal(path, 'owner', 'bot')
+  j.accept([msg('a'), msg('b'), msg('c')], 'ok', 1000)
+  const candidate = j.take(100, 1500)
+  assert.equal(candidate.frozen, false)
+  assert.equal(j.pending().length, 3)
+  j.freeze({ ...candidate, id: 'b', originals: candidate.originals.slice(0, 2) })
+  j.close()
+  j = new Journal(path, 'owner', 'bot')
+  t.after(() => j.close())
+  const replay = j.take(0)
+  assert.equal(replay.frozen, true)
+  assert.deepEqual(ids(replay), ['a', 'b'])
+  j.admitted(replay.id)
+  assert.deepEqual(ids(j.take(0)), ['c'])
 })

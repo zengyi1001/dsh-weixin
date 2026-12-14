@@ -5,7 +5,7 @@ import type { InboundMessage } from '../ilink.js'
 
 export type ResourceRecord = { id: string; size: number; mime: string; expiresAt: number; digest: string }
 export type Original = InboundMessage & { message_id: string; context_token: string }
-export type Batch = { id: string; originals: Original[]; control: boolean }
+export type Batch = { id: string; originals: Original[]; frozen: boolean }
 type Row = {
   id: string
   payload: string
@@ -20,7 +20,7 @@ function classify(m: InboundMessage) {
   const items = m.item_list ?? []
   const text =
     items.length === 1 && items[0]?.type === 1 && !items[0].ref_msg ? items[0].text_item?.text?.trim() : ''
-  if (text?.startsWith('/')) return /^\/(approve|deny|stop)(?:\s|$)/iu.test(text) ? 'control' : 'command'
+  if (text && /^\/[A-Za-z0-9][A-Za-z0-9_.-]*(?=$|\s)/.test(text)) return 'command'
   if (items.some((i) => i.type === 3)) return 'voice'
   if (items.some((i) => i.type === 2 || i.type === 4 || i.type === 5)) return 'attachment'
   return 'normal'
@@ -34,6 +34,8 @@ export class Journal {
     private owner: string,
     bot: string,
     cursor = '',
+    private retentionMs = 30 * 86400000,
+    legacyReplies: [string, string][] = [],
   ) {
     if (path !== ':memory:') {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -54,6 +56,30 @@ export class Journal {
       this.db.prepare('INSERT OR IGNORE INTO checkpoint VALUES(1,?,?,?,0)').run(owner, bot, cursor)
       if (!this.db.prepare('SELECT 1 FROM checkpoint WHERE owner=? AND bot=?').get(owner, bot))
         throw new Error('微信收件记录与账号不匹配')
+      if (
+        !this.db
+          .prepare('PRAGMA table_info(replies)')
+          .all()
+          .some((col) => col.name === 'expiresAt')
+      ) {
+        this.transaction(() => {
+          this.db.exec('ALTER TABLE replies ADD COLUMN expiresAt INTEGER')
+          const expiry = Date.now() + this.retentionMs
+          this.db.prepare('UPDATE replies SET expiresAt=?').run(expiry)
+          const legacy = this.db.prepare(
+            'INSERT OR IGNORE INTO replies(seq,id,token,expiresAt) VALUES(?,?,?,?)',
+          )
+          legacyReplies.forEach(([id, token], index) =>
+            legacy.run(index - legacyReplies.length, id, token, expiry),
+          )
+        })
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS reply_expiry ON replies(expiresAt)')
+      this.db.prepare('DELETE FROM replies WHERE expiresAt<=?').run(Date.now())
+      // Legacy waiting events were already handed off to DSH.
+      this.db.exec(
+        "UPDATE inbox SET state='done', payload=NULL WHERE state IN ('waiting','interrupted'); UPDATE inbox SET kind='command' WHERE kind='control';",
+      )
     } catch (err) {
       this.db.close()
       throw err
@@ -84,24 +110,20 @@ export class Journal {
   removeResource(id: string) {
     this.db.prepare('DELETE FROM resources WHERE id=?').run(id)
   }
-  replies(): [string, string][] {
-    return this.db
-      .prepare('SELECT id,token FROM replies ORDER BY seq')
-      .all()
-      .map((r) => [String(r.id), String(r.token)])
+  replyToken(id?: string): string | undefined {
+    const row =
+      id === undefined
+        ? this.db
+            .prepare('SELECT token FROM replies WHERE expiresAt>? ORDER BY seq DESC LIMIT 1')
+            .get(Date.now())
+        : this.db.prepare('SELECT token FROM replies WHERE id=? AND expiresAt>?').get(id, Date.now())
+    return row?.token as string | undefined
   }
   get cursor() {
     return this.db.prepare('SELECT cursor FROM checkpoint').get()!.cursor as string
   }
-  get waiting() {
-    return this.db.prepare("SELECT id FROM inbox WHERE state='waiting' ORDER BY seq LIMIT 1").get()?.id as
-      | string
-      | undefined
-  }
   get count() {
-    return Number(
-      this.db.prepare("SELECT count(*) AS n FROM inbox WHERE state IN ('queued','waiting')").get()!.n,
-    )
+    return Number(this.db.prepare("SELECT count(*) AS n FROM inbox WHERE state='queued'").get()!.n)
   }
 
   /** Messages that can be downloaded before delivery freezes a batch. */
@@ -113,22 +135,13 @@ export class Journal {
     ).map((r) => JSON.parse(r.payload) as Original)
   }
 
-  accept(
-    messages: InboundMessage[],
-    cursor: string | undefined,
-    busy: boolean,
-    now = Date.now(),
-    batching = true,
-  ): Original[] {
+  accept(messages: InboundMessage[], cursor?: string, now = Date.now()): Original[] {
     const inserted: Original[] = []
     if (!messages.length && (cursor === undefined || cursor === this.cursor)) return inserted
     this.transaction(() => {
-      let burst = Number(this.db.prepare('SELECT burst FROM checkpoint').get()!.burst)
       const insert = this.db.prepare(
         "INSERT OR IGNORE INTO inbox(id,payload,kind,arrived,burst,state) VALUES(?,?,?,?,?,'queued')",
       )
-      // A command advances the boundary. Positive numbers identify follow-up bursts;
-      // nonpositive numbers identify messages that arrived while idle.
       for (const m of messages) {
         if (
           m.group_id ||
@@ -141,20 +154,16 @@ export class Journal {
         if (!id || id.includes('|')) continue
         const kind = classify(m)
         const data = JSON.stringify({ ...m, message_id: id, create_time_ms: m.create_time_ms || now })
-        if (!insert.run(id, data, kind, now, busy && batching ? burst + 1 : -burst).changes) continue
+        if (!insert.run(id, data, kind, now, 0).changes) continue
         inserted.push(JSON.parse(data) as Original)
-        if (kind === 'command' || kind === 'control') {
-          burst++
-        }
       }
-      this.db.prepare('UPDATE checkpoint SET cursor=?,burst=?').run(cursor ?? this.cursor, burst)
+      this.db.prepare('UPDATE checkpoint SET cursor=?').run(cursor ?? this.cursor)
     })
     return inserted
   }
 
-  /** Return the remaining quiet period or freeze the next batch for delivery. */
+  /** Return the remaining quiet period or propose a FIFO prefix for size checking. */
   take(
-    control: boolean,
     windowMs: number,
     now = Date.now(),
     options: { attachmentDebounceMs?: number; voiceDebounceMs?: number; maxDebounceMs?: number } = {},
@@ -163,50 +172,47 @@ export class Journal {
     const voiceDebounceMs = options.voiceDebounceMs ?? 3000
     const maxDebounceMs = options.maxDebounceMs ?? 15000
     const quietMs = (kind: string) => {
-      if (!windowMs || kind === 'command' || kind === 'control') return 0
+      if (!windowMs || kind === 'command') return 0
       if (kind === 'voice') return voiceDebounceMs
       if (kind === 'attachment' || kind === 'image') return attachmentDebounceMs
       return windowMs
     }
-    const boundary = (burst: number) => (burst > 0 ? burst - 1 : -burst)
     const rows = this.db
-      .prepare(
-        `SELECT * FROM inbox WHERE state='queued' AND kind ${control ? '=' : '!='} 'control' ORDER BY seq LIMIT 32`,
-      )
+      .prepare("SELECT * FROM inbox WHERE state='queued' ORDER BY seq LIMIT 32")
       .all() as unknown as Row[]
     const first = rows[0]
     if (!first) return
     const selected: Row[] = []
-    let bytes = 0,
+    let standalone = false,
       media = 0
     for (const row of rows) {
       if (first.groupId) {
         if (row.groupId !== first.groupId) break
       } else {
-        if (
-          row.groupId ||
-          (selected.length && (!windowMs || control || row.kind === 'command' || first.kind === 'command'))
-        )
-          break
+        if (row.groupId || (selected.length && (!windowMs || first.kind === 'command'))) break
+        if (selected.length && row.kind === 'command') break
         if (selected.length) {
           const prev = selected.at(-1)!
-          if (boundary(row.burst) !== boundary(first.burst) || row.arrived - first.arrived >= maxDebounceMs)
-            break
-          // Follow-ups received during the same running turn may span a quiet period.
-          if ((prev.burst <= 0 || row.burst <= 0) && row.arrived - prev.arrived >= quietMs(prev.kind)) break
+          // Keep legacy batch boundaries for messages queued before the FIFO migration.
+          if (row.burst !== first.burst || row.arrived - first.arrived >= maxDebounceMs) break
+          if (row.arrived - prev.arrived >= quietMs(prev.kind)) break
         }
         const items = (JSON.parse(row.payload) as Original).item_list ?? []
-        bytes += Buffer.byteLength(row.payload)
+        // Inspect payloads as well as kind so pending rows from older releases are covered.
+        standalone = items.some((item) => !!item.ref_msg)
+        if (standalone && selected.length) break
         media += items.filter(
           (i) => i.type !== 1 || (i.ref_msg?.message_item?.type && i.ref_msg.message_item.type !== 1),
         ).length
-        if (selected.length && (media > 9 || bytes > 96 * 1024)) break
+        if (selected.length && media > 9) break
       }
       selected.push(row)
+      if (standalone) break
     }
     const last = selected.at(-1)!
     const debounce = quietMs(last.kind)
     if (
+      !standalone &&
       !first.groupId &&
       debounce > 0 &&
       selected.length === rows.length &&
@@ -216,37 +222,45 @@ export class Journal {
       const delay = Math.min(last.arrived + debounce, first.arrived + maxDebounceMs) - now
       if (delay > 0) return delay
     }
-    if (!first.groupId)
-      this.transaction(() => {
-        const freeze = this.db.prepare('UPDATE inbox SET groupId=? WHERE id=?')
-        for (const row of selected) freeze.run(last.id, row.id)
-        const latest = JSON.parse(last.payload) as Original
+    return {
+      id: last.id,
+      originals: selected.map((r) => JSON.parse(r.payload) as Original),
+      frozen: !!first.groupId,
+    }
+  }
+
+  /** Persist the exact prefix before the first receive call. Never resize a replay. */
+  freeze(batch: Batch) {
+    if (batch.frozen) {
+      // A stalled replay can outlive the original reply retention window.
+      if (!this.replyToken(batch.id))
         this.db
-          .prepare('INSERT OR REPLACE INTO replies(id,token) VALUES(?,?)')
-          .run(last.id, latest.context_token)
-        this.db.exec(
-          'DELETE FROM replies WHERE seq <= (SELECT seq FROM replies ORDER BY seq DESC LIMIT 1 OFFSET 128)',
-        )
-      })
-    return { id: last.id, originals: selected.map((r) => JSON.parse(r.payload) as Original), control }
+          .prepare('INSERT OR REPLACE INTO replies(id,token,expiresAt) VALUES(?,?,?)')
+          .run(batch.id, batch.originals.at(-1)!.context_token, Date.now() + this.retentionMs)
+      return
+    }
+    this.transaction(() => {
+      const freeze = this.db.prepare(
+        "UPDATE inbox SET groupId=? WHERE id=? AND state='queued' AND groupId IS NULL",
+      )
+      for (const row of batch.originals) {
+        if (!freeze.run(batch.id, row.message_id).changes) throw new Error('微信消息批次已变更')
+      }
+      const now = Date.now()
+      this.db.prepare('DELETE FROM replies WHERE expiresAt<=?').run(now)
+      this.db
+        .prepare('INSERT OR REPLACE INTO replies(id,token,expiresAt) VALUES(?,?,?)')
+        .run(batch.id, batch.originals.at(-1)!.context_token, now + this.retentionMs)
+    })
   }
 
   /** DSH owns the durable event now. Never replay admitted work, even if the host restarts mid-turn. */
-  admitted(id: string, wait: boolean) {
+  admitted(id: string) {
     this.transaction(() => {
-      this.db
-        .prepare(
-          "UPDATE inbox SET payload=NULL,state=CASE WHEN id=? AND ? THEN 'waiting' ELSE 'done' END WHERE groupId=?",
-        )
-        .run(id, Number(wait), id)
+      this.db.prepare("UPDATE inbox SET payload=NULL,state='done' WHERE groupId=?").run(id)
       this.db.exec(
         `DELETE FROM inbox WHERE state IN ('done','interrupted') AND seq <= (SELECT seq FROM inbox ORDER BY seq DESC LIMIT 1 OFFSET ${retained})`,
       )
     })
-  }
-  finish(id: string, interrupted = false) {
-    this.db
-      .prepare("UPDATE inbox SET state=? WHERE id=? AND state='waiting'")
-      .run(interrupted ? 'interrupted' : 'done', id)
   }
 }

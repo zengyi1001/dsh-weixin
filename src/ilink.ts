@@ -1,3 +1,4 @@
+import type { Http } from '@deepseek-ai/cordis-plugin-http'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -6,7 +7,10 @@ const API = 'https://ilinkai.weixin.qq.com'
 const APP_HEADERS = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(0x00030000) }
 const CHANNEL_VERSION = '3.0.0/dsh-weixin-0.3.0'
 
+export type Transport = (url: URL, options: Http.RequestConfig) => Promise<Response>
+
 export interface Auth {
+  http?: Transport
   token: string
   botId?: string
   ownerId?: string
@@ -62,6 +66,7 @@ interface QrStatus {
 }
 
 interface BindingCallbacks {
+  http?: Transport
   showQr(content: string): Promise<void>
   scanned(): void
   verify(signal: AbortSignal): Promise<string>
@@ -88,8 +93,12 @@ function jsonHeaders(token?: string): Record<string, string> {
   }
 }
 
-async function readJson<T>(endpoint: string, url: URL, init: RequestInit): Promise<T> {
-  const response = await fetch(url, { ...init, redirect: 'error' })
+async function readJson<T>(endpoint: string, url: URL, init: RequestInit, http?: Transport): Promise<T> {
+  // Cordis logs full URLs at debug level. Never pass QR codes or verification digits to its URL logger.
+  const response = http && !url.search
+    ? await http(url, { method: init.method, data: init.body, headers: init.headers as Record<string,string>,
+        signal: init.signal ?? undefined, redirect: 'error' })
+    : await fetch(url, { ...init, redirect: 'error' })
   if (!response.ok) {
     if (response.status === 401 && new Headers(init.headers).has('Authorization')) throw new ExpiredCredentialError()
     throw new Error(`iLink ${endpoint}: HTTP ${response.status}`)
@@ -127,7 +136,7 @@ async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remainin
       local_token_list: [],
       ...(verifyPin ? { bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64') } : {}),
     }),
-  }).catch(() => {
+  }, callbacks.http).catch(() => {
     lifetime.throwIfAborted()
     throw new Error('获取微信二维码失败，请稍后重试。')
   })
@@ -143,7 +152,7 @@ async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remainin
     try {
       result = await readJson<QrStatus>('get_qrcode_status', url, {
         signal: AbortSignal.any([lifetime, AbortSignal.timeout(35_000)]), headers: APP_HEADERS,
-      })
+      }, callbacks.http)
     } catch {
       lifetime.throwIfAborted()
       await sleep(1000, undefined, { signal: lifetime })
@@ -195,7 +204,7 @@ async function botRpc<T>(auth: Auth, endpoint: string, payload: object, timeout:
       ...payload,
       base_info: { channel_version: CHANNEL_VERSION, bot_agent: `DSH-Weixin/${CHANNEL_VERSION}` },
     }),
-  })
+  }, auth.http)
 }
 
 export async function notifyLifecycle(auth: Auth, running: boolean, signal: AbortSignal): Promise<void> {
@@ -219,23 +228,14 @@ export async function sendTyping(auth: Auth, to: string, ticket: string, active:
   await botRpc(auth, 'sendtyping', { ilink_user_id: to, typing_ticket: ticket, status: active ? 1 : 2 }, 8000, signal)
 }
 
-export async function sendProgress(auth: Auth, to: string, token: string, runId: string, item: object, signal: AbortSignal): Promise<void> {
-  await publish(auth, to, token, item, signal, { runId })
-}
-
 export async function sendText(auth: Auth, to: string, text: string, contextToken: string | undefined, signal: AbortSignal,
-  options: { clientId?: string; runId?: string } = {}): Promise<string> {
-  return publish(auth, to, contextToken, { type: 1, text_item: { text } }, signal, options)
-}
-
-async function publish(auth: Auth, to: string, contextToken: string | undefined, item: object, signal: AbortSignal,
-  options: { clientId?: string; runId?: string }): Promise<string> {
+  options: { clientId?: string } = {}): Promise<string> {
   const clientId = options.clientId ?? `dsh-${randomUUID()}`
   const result = await botRpc<{ message_id?: string }>(auth, 'sendmessage', {
     msg: {
       from_user_id: '', to_user_id: to, client_id: clientId,
       message_type: 2, message_state: 2, context_token: contextToken,
-      run_id: options.runId, item_list: [item],
+      item_list: [{ type: 1, text_item: { text } }],
     },
   }, 15_000, signal)
   return result.message_id ? String(result.message_id) : clientId

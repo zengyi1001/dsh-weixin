@@ -13,7 +13,6 @@ export interface AttachmentTarget {
     to: string;
     contextToken?: string;
     clientId?: string;
-    runId?: string;
 }
 export interface MediaDownloadTimeouts {
     timeoutMs?: number;

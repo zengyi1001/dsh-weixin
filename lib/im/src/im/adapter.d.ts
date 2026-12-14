@@ -3,21 +3,19 @@ import { Adapter, PlatformError, type Mode, type PrepareContext, type ResolvedRe
 import type { Context } from '@deepseek-ai/cordis';
 import { type MediaTypes } from './media.js';
 import { type Auth } from '../ilink.js';
-export declare const DEFAULT_DEBOUNCE_MS = 3500;
+export declare const DEFAULT_DEBOUNCE_MS = 0;
 /** Configuration passed by the Weixin account connector. */
 export interface WeixinConfig extends Auth {
     /** Account identity used for the stable Satori login id. */
     botId: string;
     /** Only this user may create inbound chats or receive outbound messages. */
     ownerId: string;
-    progress?: boolean;
     resourceDir?: string;
     journalPath?: string;
     debounceMs?: number;
     attachmentDebounceMs?: number;
     voiceDebounceMs?: number;
     maxDebounceMs?: number;
-    errorNotices?: boolean;
     mediaDownload?: {
         timeoutMs: number;
         idleTimeoutMs: number;
@@ -40,7 +38,6 @@ export declare class WeixinBot extends Adapter<WeixinConfig, {
     private prefetch?;
     private abort?;
     private polling?;
-    private readonly contextTokens;
     constructor(ctx: Context, config: WeixinConfig);
     upload(_ref: ResourceRef, _scope: string, _ctx: PrepareContext): Promise<ResolvedResource>;
     resourceScope(target: Target, _kind: ResourceKind): string;
@@ -53,7 +50,7 @@ export declare class WeixinBot extends Adapter<WeixinConfig, {
     disconnect(): Promise<void>;
     private shutdown;
     private assertOwnerTarget;
-    private deliverBatch;
+    private prepareBatch;
     private poll;
 }
 export default WeixinBot;

@@ -185,7 +185,7 @@ export async function uploadWeixinMedia(
 export async function sendWeixinMediaPayload(
   auth: Auth,
   ownerId: string,
-  target: { to: string; contextToken?: string; clientId?: string; runId?: string },
+  target: { to: string; contextToken?: string; clientId?: string },
   payload: WeixinMediaPayload,
   signal: AbortSignal,
   authorizeSend?: () => void,
