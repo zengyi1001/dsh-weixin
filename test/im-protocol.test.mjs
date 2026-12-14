@@ -25,32 +25,17 @@ test('partial quote uses exact selection or reports unavailable on mismatch', ()
 test('expired QR refreshes with a new code',async t=>{
   const responses = [{qrcode:'a',qrcode_img_content:'a'},{status:'expired'},
     {qrcode:'b',qrcode_img_content:'b'},{status:'confirmed',bot_token:'token',ilink_bot_id:'bot',ilink_user_id:'u'}]
-  t.mock.method(globalThis,'fetch',async()=>Response.json(responses.shift()))
-  const seen = []
-  await bind({showQr:async code=>seen.push(code)},new AbortController().signal)
-  assert.deepEqual(seen,['a','b'])
-})
-
-test('verify PIN is opt in and survives QR refreshes', async t => {
   const payloads = []
-  const responses = [
-    {qrcode:'a',qrcode_img_content:'a'}, {status:'expired'},
-    {qrcode:'b',qrcode_img_content:'b'}, {status:'confirmed',bot_token:'token'},
-    {qrcode:'c',qrcode_img_content:'c'}, {status:'expired'},
-    {qrcode:'d',qrcode_img_content:'d'}, {status:'confirmed',bot_token:'token'},
-  ]
-  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+  t.mock.method(globalThis,'fetch',async(url, options = {})=>{
     if (url.pathname.endsWith('get_bot_qrcode')) payloads.push(JSON.parse(options.body))
     return Response.json(responses.shift())
   })
-  const callbacks = {showQr: async () => {}}
-  await bind(callbacks, new AbortController().signal)
-  await bind(callbacks, new AbortController().signal, true)
-  assert.equal(payloads.length, 4)
-  assert.equal(payloads[0].bot_spam_business_data, undefined)
-  assert.equal(payloads[1].bot_spam_business_data, undefined)
-  assert.equal(JSON.parse(Buffer.from(payloads[2].bot_spam_business_data, 'base64').toString()).verify_pin, 1)
-  assert.equal(JSON.parse(Buffer.from(payloads[3].bot_spam_business_data, 'base64').toString()).verify_pin, 1)
+  const seen = []
+  await bind({showQr:async code=>seen.push(code)},new AbortController().signal)
+  assert.deepEqual(seen,['a','b'])
+  assert.equal(payloads.length, 2)
+  assert.deepEqual(payloads.map(payload => JSON.parse(Buffer.from(payload.bot_spam_business_data, 'base64').toString())),
+    [{ verify_pin: 1 }, { verify_pin: 1 }])
 })
 
 test('empty sendmessage HTTP 200 is an error while a JSON empty object remains success', async t => {

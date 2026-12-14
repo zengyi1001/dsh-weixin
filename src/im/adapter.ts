@@ -1,5 +1,6 @@
 /** Native DSH 0.3 Satori adapter for owner-only Weixin direct messages. */
 
+import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { h, type Element } from '@deepseek-ai/satori-element'
 import {
@@ -37,6 +38,9 @@ import {
 import { ExpiredCredentialError, getUpdates, notifyLifecycle, sendText, type Auth } from '../ilink.js'
 
 export const DEFAULT_DEBOUNCE_MS = 0
+
+const avatarFile = new URL('./assets/clawbot.png', import.meta.resolve('dsh-weixin/package.json'))
+const avatar = 'data:image/png;base64,' + readFileSync(avatarFile, 'base64')
 
 /** Configuration passed by the Weixin account connector. */
 export interface WeixinConfig extends Auth {
@@ -89,7 +93,7 @@ export class WeixinBot extends Adapter<WeixinConfig, { media: Mode<MediaTypes> }
   constructor(ctx: Context, config: WeixinConfig) {
     super(ctx, config, { id: `weixin:${config.botId}`, platform: 'weixin' })
     this.selfId = config.botId
-    this.user = { id: config.botId, name: 'Weixin bot', isBot: true }
+    this.user = { id: config.botId, name: 'Weixin bot', avatar, isBot: true }
   }
 
   override async upload(_ref: ResourceRef, _scope: string, _ctx: PrepareContext): Promise<ResolvedResource> {

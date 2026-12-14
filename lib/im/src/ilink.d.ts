@@ -75,7 +75,7 @@ interface BindingCallbacks {
 }
 export declare class ExpiredCredentialError extends Error {
 }
-export declare function bind(callbacks: BindingCallbacks, signal: AbortSignal, verifyPin?: boolean): Promise<Auth>;
+export declare function bind(callbacks: BindingCallbacks, signal: AbortSignal): Promise<Auth>;
 export declare function notifyLifecycle(auth: Auth, running: boolean, signal: AbortSignal): Promise<void>;
 export declare function mediaRpc<T>(auth: Auth, endpoint: string, payload: object, signal: AbortSignal): Promise<T>;
 export declare function getUpdates(auth: Auth, cursor: string, timeout: number, signal: AbortSignal): Promise<Updates>;

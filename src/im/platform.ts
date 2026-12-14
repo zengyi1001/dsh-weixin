@@ -4,6 +4,7 @@ import type { ImBot, ImConnectorPlatform, ImProvisionSession } from '@deepseek-a
 import z from '@deepseek-ai/schemastery'
 import { bind, type Auth, type Transport } from '../ilink.js'
 import Adapter, { DEFAULT_DEBOUNCE_MS, type WeixinConfig } from './adapter.js'
+import { PinVerification } from './verification.js'
 
 export function registration(auth: Auth & { cursor?: string }) {
   if (!auth.botId?.trim() || !auth.ownerId?.trim() || !auth.token?.trim()) {
@@ -30,7 +31,7 @@ function credentials(bot: ImBot, secret: string): Auth & { botId: string; ownerI
   throw new Error('微信凭据与机器人不匹配，请通过扫码添加微信。')
 }
 
-async function verify(session: ImProvisionSession, signal: AbortSignal) {
+async function verify(session: ImProvisionSession, signal: AbortSignal, pins: PinVerification | undefined, url: string, retry: boolean) {
   const message = '输入手机微信显示的数字'
   signal.throwIfAborted()
   const value = await session.prompt({ kind: 'secret', message, signal }).catch(async (err: unknown) => {
@@ -38,18 +39,8 @@ async function verify(session: ImProvisionSession, signal: AbortSignal) {
     // Only the rc.1 bot page's unsupported prompt needs a local fallback.
     if (!(err instanceof Error) || err.name !== 'PromptRefused' || !('code' in err) || err.code !== 'prompt')
       throw err
-    if (process.platform !== 'darwin')
-      throw new Error('当前 DSH 机器人页面不支持输入微信验证数字，请使用支持交互验证的客户端。')
-    const { execFile } = await import('node:child_process')
-    const { promisify } = await import('node:util')
-    const script =
-      'text returned of (display dialog "输入手机微信显示的数字" with title "微信绑定" default answer "" with hidden answer buttons {"取消", "确认"} default button "确认" cancel button "取消")'
-    return (
-      await promisify(execFile)('/usr/bin/osascript', ['-e', script], { signal }).catch(() => {
-        signal.throwIfAborted()
-        throw new Error('微信验证已取消或无法打开系统弹窗。')
-      })
-    ).stdout.trim()
+    if (!pins) throw err
+    return pins.ask(signal, notice => session.notify(notice), url, retry)
   })
   signal.throwIfAborted()
   if (!/^\d{6}$/u.test(value)) throw new Error('请输入六位数字。')
@@ -63,7 +54,6 @@ export interface ChannelOptions {
   debounceMs?: number
   mediaTimeoutMs?: number
   mediaIdleTimeoutMs?: number
-  verifyPin?: boolean
 }
 
 export const channelOptions = z.object({
@@ -73,13 +63,13 @@ export const channelOptions = z.object({
   debounceMs: z.natural().max(60000),
   mediaTimeoutMs: z.natural().max(3600000),
   mediaIdleTimeoutMs: z.natural().max(3600000),
-  verifyPin: z.boolean(),
 })
 
 export function weixinPlatform(
   profile: string,
   defaults: ChannelOptions = {},
   http?: Transport,
+  pinVerification?: PinVerification,
 ): ImConnectorPlatform<ChannelOptions> {
   return {
     id: 'weixin',
@@ -87,18 +77,21 @@ export function weixinPlatform(
     adapter: Adapter,
     satoriId: (id) => 'weixin:' + id,
     async provision(session) {
+      let qrUrl = ''
+      let verificationCount = 0
       return registration(
         await bind(
           {
             http,
             async showQr(url) {
+              qrUrl = url
+              verificationCount = 0
               session.notify({ message: '请使用微信扫码绑定。', url })
             },
             scanned() {},
-            verify: (signal) => verify(session, signal),
+            verify: signal => verify(session, signal, pinVerification, qrUrl, verificationCount++ > 0),
           },
           session.signal,
-          session.options?.verifyPin ?? defaults.verifyPin ?? false,
         ),
       )
     },

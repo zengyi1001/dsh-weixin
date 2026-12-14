@@ -1,6 +1,7 @@
 import type { ImConnectorPlatform } from '@deepseek-ai/dsh-im-connector';
 import z from '@deepseek-ai/schemastery';
 import { type Auth, type Transport } from '../ilink.js';
+import { PinVerification } from './verification.js';
 export declare function registration(auth: Auth & {
     cursor?: string;
 }): {
@@ -15,7 +16,6 @@ export interface ChannelOptions {
     debounceMs?: number;
     mediaTimeoutMs?: number;
     mediaIdleTimeoutMs?: number;
-    verifyPin?: boolean;
 }
 export declare const channelOptions: z<Schemastery.ObjectS<NoInfer<{
     attachmentDebounceMs: z<number, number, "plain">;
@@ -24,7 +24,6 @@ export declare const channelOptions: z<Schemastery.ObjectS<NoInfer<{
     debounceMs: z<number, number, "plain">;
     mediaTimeoutMs: z<number, number, "plain">;
     mediaIdleTimeoutMs: z<number, number, "plain">;
-    verifyPin: z<boolean, boolean, "plain">;
 }>>, Schemastery.ObjectT<NoInfer<{
     attachmentDebounceMs: z<number, number, "plain">;
     voiceDebounceMs: z<number, number, "plain">;
@@ -32,6 +31,5 @@ export declare const channelOptions: z<Schemastery.ObjectS<NoInfer<{
     debounceMs: z<number, number, "plain">;
     mediaTimeoutMs: z<number, number, "plain">;
     mediaIdleTimeoutMs: z<number, number, "plain">;
-    verifyPin: z<boolean, boolean, "plain">;
 }>>, "plain">;
-export declare function weixinPlatform(profile: string, defaults?: ChannelOptions, http?: Transport): ImConnectorPlatform<ChannelOptions>;
+export declare function weixinPlatform(profile: string, defaults?: ChannelOptions, http?: Transport, pinVerification?: PinVerification): ImConnectorPlatform<ChannelOptions>;

@@ -120,12 +120,12 @@ async function readJson<T>(endpoint: string, url: URL, init: RequestInit, http?:
   return result
 }
 
-export async function bind(callbacks: BindingCallbacks, signal: AbortSignal, verifyPin = false): Promise<Auth> {
+export async function bind(callbacks: BindingCallbacks, signal: AbortSignal): Promise<Auth> {
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)])
-  return scan(callbacks, lifetime, 3, verifyPin)
+  return scan(callbacks, lifetime, 3)
 }
 
-async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remaining: number, verifyPin: boolean): Promise<Auth> {
+async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remaining: number): Promise<Auth> {
   lifetime.throwIfAborted()
   const qrUrl = new URL('/ilink/bot/get_bot_qrcode?bot_type=3', API)
   const qr = await readJson<{ qrcode?: string; qrcode_img_content?: string }>('get_bot_qrcode', qrUrl, {
@@ -134,7 +134,7 @@ async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remainin
     headers: jsonHeaders(),
     body: JSON.stringify({
       local_token_list: [],
-      ...(verifyPin ? { bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64') } : {}),
+      bot_spam_business_data: Buffer.from(JSON.stringify({ verify_pin: 1 }), 'utf8').toString('base64'),
     }),
   }, callbacks.http).catch(() => {
     lifetime.throwIfAborted()
@@ -183,10 +183,10 @@ async function scan(callbacks: BindingCallbacks, lifetime: AbortSignal, remainin
       case 'binded_redirect':
         throw new Error('微信未签发新凭据。请在微信中解除旧连接后重试。')
       case 'expired':
-        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1, verifyPin)
+        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1)
         throw new Error('二维码已过期，请重新生成。')
       case 'verify_code_blocked':
-        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1, verifyPin)
+        if (remaining > 0) return scan(callbacks, lifetime, remaining - 1)
         throw new Error('验证码尝试次数过多，请重新扫码。')
       default:
         await sleep(500, undefined, { signal: lifetime })

@@ -26,10 +26,13 @@
       "types": "./lib/im/index.d.ts",
       "default": "./lib/im/index.js"
     },
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/im",
+    "client.js",
+    "assets/clawbot.png",
     "cordis.patch.yml",
     "README.md",
     "README.zh_CN.md",
@@ -60,6 +63,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "scripts": {

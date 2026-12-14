@@ -1,7 +1,7 @@
 import { createCipheriv } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -20,9 +20,11 @@ async function temporary(t) {
 }
 
 test('native QR provisioning uses DSH notice and secret prompt', async t => {
+  const qrRequests = []
   const answers = [{ qrcode: 'q', qrcode_img_content: 'https://example.org/q' }, { status: 'need_verifycode' },
     { status: 'confirmed', ilink_bot_id: 'bot', ilink_user_id: 'owner', bot_token: 'secret' }]
-  t.mock.method(globalThis, 'fetch', async url => {
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    if (url.pathname.endsWith('/get_bot_qrcode')) qrRequests.push(JSON.parse(init.body))
     if (answers.length === 1) assert.equal(url.searchParams.get('verify_code'), '123456')
     return Response.json(answers.shift())
   })
@@ -34,6 +36,8 @@ test('native QR provisioning uses DSH notice and secret prompt', async t => {
   assert.equal(result.owner, 'owner')
   assert.equal(result.appId, 'bot')
   assert.equal(JSON.parse(result.secret).token, 'secret')
+  assert.equal(qrRequests.length, 1)
+  assert.equal(JSON.parse(Buffer.from(qrRequests[0].bot_spam_business_data, 'base64').toString()).verify_pin, 1)
   assert.equal(answers.length, 0)
 })
 
@@ -124,6 +128,8 @@ test('real Satori lifecycle, inbound deduplication and targeted reply', { timeou
   assert.match(incoming[0].content.toString(), /你好/)
   const adapter = ctx.bots[0]
   assert.equal(adapter.id, 'weixin:bot')
+  const icon = await readFile(new URL('../assets/clawbot.png', import.meta.url), 'base64')
+  assert.equal(adapter.user.avatar, 'data:image/png;base64,' + icon)
   await adapter.send({chat: incoming[0].chat}, h.markdown('**测试回复**'))
   assert.equal(sent[0].to_user_id, 'owner')
   assert.equal(sent[0].context_token, 'ctx')
