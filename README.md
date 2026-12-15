@@ -53,3 +53,11 @@ github:zengyi1001/dsh-weixin#release
 ## 固定版本与源码
 
 如需在 DSH 0.3.0-rc.1 上固定安装旧版 0.3.1，使用 `github:zengyi1001/dsh-weixin#runtime-v0.3.1`。[默认分支 main](https://github.com/zengyi1001/dsh-weixin/tree/main) 仅用于源码开发。
+
+## 交流与反馈
+
+使用 DSH-Weixin 时遇到问题，或有改进建议，欢迎扫码添加我的微信。
+
+<p align="center">
+  <img src="docs/wechat.jpg" width="288" alt="DSH-Weixin 作者的个人微信名片，扫码添加好友">
+</p>
