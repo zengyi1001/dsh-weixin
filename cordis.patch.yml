@@ -1,0 +1,5 @@
+- insert:
+    - id: im-connector-weixin
+      name: dsh-weixin
+      isolate:
+        http: im

@@ -1,6 +1,6 @@
 // DSH 0.3.0-rc.1 has no platform mark API. Keep the native buttons and their handlers.
 window.__ModuleLoader__.load({
-  id: 'dsh-weixin-runtime',
+  id: 'dsh-weixin',
   factory() {
     const mark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
       <rect width="48" height="48" rx="11" fill="#07C160"/>
@@ -171,6 +171,6 @@ window.__ModuleLoader__.load({
         document.querySelectorAll(`[${attr}]`).forEach(icon => icon.removeAttribute(attr))
       }, 'weixin platform mark')
     }
-    return { name: 'dsh-weixin-runtime/client', inject: ['connection'], apply }
+    return { name: 'dsh-weixin/client', inject: ['connection'], apply }
   },
 })

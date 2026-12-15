@@ -1,5 +1,23 @@
 {
-  "name": "dsh-weixin-runtime",
+  "name": "dsh-weixin",
+  "version": "0.3.1",
+  "description": "Weixin private messaging adapter for DeepSeek Harness IM",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "weixin",
+    "wechat",
+    "ilink"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zengyi1001/dsh-weixin.git",
+    "directory": "."
+  },
+  "engines": {
+    "node": ">=22.13.0",
+    "dsh": "0.3.0-rc.1"
+  },
   "type": "module",
   "main": "lib/im/index.js",
   "types": "lib/im/index.d.ts",
@@ -11,30 +29,32 @@
     "./client": "./client.js",
     "./package.json": "./package.json"
   },
-  "dsh": {
-    "client": {
-      "platform": "web"
-    }
+  "files": [
+    "lib/im",
+    "client.js",
+    "assets/clawbot.png",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh_CN.md",
+    "docs/weixin-im-parity.md"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/cordis-plugin-http": "~1.6.1",
+    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
+    "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1"
   },
   "dependencies": {
     "@deepseek-ai/satori-element": "~4.0.1",
     "@deepseek-ai/schemastery": "~3.20.0",
     "silk-wasm": "^3.7.1"
   },
-  "version": "0.3.1",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/zengyi1001/dsh-weixin.git",
-    "directory": "."
-  },
-  "engines": {
-    "node": ">=22.13.0",
-    "dsh": "0.3.0-rc.1"
-  },
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/cordis-plugin-http": "~1.6.1",
-    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
-    "@deepseek-ai/dsh-im-connector": "0.3.0-rc.1"
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
   }
 }
