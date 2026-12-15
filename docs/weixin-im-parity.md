@@ -1,4 +1,4 @@
-# DSH-Weixin 0.3.0 验收说明
+# DSH-Weixin 0.3.1 验收说明
 
 目标环境为 DeepSeek Harness 桌面版 0.3.0-rc.1 和同版本 IM Bundle。对照[腾讯 3.0.0-beta-1 发布包](https://registry.npmjs.org/@tencent-weixin/openclaw-weixin/-/openclaw-weixin-3.0.0-beta-1.tgz)中的 inbound-batcher、inbound-journal、prepare-inbound 等模块。微信插件只接受扫码绑定者本人的私聊，Agent、会话、命令及工具沿用 DSH 原生 IM。
 

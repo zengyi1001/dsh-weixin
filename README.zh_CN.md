@@ -9,7 +9,7 @@ npm test
 npm pack --dry-run
 ```
 
-`npm test` 先构建，再使用本地模拟的 iLink 接口测试真实 Satori 适配器。新入口为 `index.ts`，构建结果在 `lib/im`。发布包只包含新入口依赖的代码。旧版独立界面、会话收件箱、业务插件示例和测试已移至[旧版通道归档分支](https://github.com/zengyi1001/dsh-weixin/tree/archive/legacy-channel-0.2)。
+`npm test` 先构建，再使用本地模拟的 iLink 接口测试真实 Satori 适配器。入口为 `index.ts`，构建结果在 `lib/im`。本地开发请从 [main](https://github.com/zengyi1001/dsh-weixin/tree/main) 或 `dev` 检出源码，构建后可用 `dsh plugin --profile web add "link:$PWD"` 加载。
 
 - `src/im/platform.ts` 向 IM Connector 注册微信，处理扫码、数字验证和凭据匹配。
 - `src/im/adapter.ts` 将私聊交给 Satori，并将 Agent 的文字和附件发送到绑定微信。DSH 负责会话、调度和通用 IM 工具。
@@ -47,8 +47,9 @@ npm pack --dry-run
 
 DSH 负责 IM 历史、Agent 会话、命令和运行中干预。排查 `/new` 时，分别检查会话 ID 和新会话的工具调用记录。插件清空队列正文不会删除 DSH 的 IM 历史。
 
-## 发布检查
+## 构建与发布
 
-1. 核对 `package.json` 中的宿主版本与实际验收版本，按本文开头的命令检查构建、测试和打包清单。确认 `lib/im` 中没有已移除模块的旧构建产物。
-2. 运行 `npm pack` 生成安装包。在隔离 profile 安装对应版本的 IM Bundle 和候选包。关闭其他使用同一微信绑定的实例，按[桌面验收步骤](docs/weixin-im-parity.md#桌面验收)复测。
-3. 将 `dev` 合入 `main` 并推送后，用 `github:zengyi1001/dsh-weixin` 从默认分支重新安装，核对版本、机器人入口和消息收发。不要用本地链接安装的结果代替远端安装检查。
+1. 在 `dev` 完成开发并检查宿主版本。发布新版本前运行 `npm version patch --no-git-tag-version` 或按需指定版本，同时提交 `package.json` 和锁文件。源码分支忽略 `lib/`。
+2. 推送 `dev` 后，[GitHub Actions](https://github.com/zengyi1001/dsh-weixin/actions) 会检查类型、构建、测试并核对安装包入口。可在本地构建后运行 `bash scripts/publish-runtime.sh --check` 检查打包结果。
+3. 合入并推送 `main` 后，检查通过才会同时更新 `release` 和固定版本标签 `runtime-v<版本号>`。安装包保留运行依赖和 DSH 元数据，移除开发依赖及脚本。不要手工修改发布分支。同版本仅修改文档时跳过发布，运行文件发生变化时需升级版本号。
+4. 在隔离环境启用对应版本的 IM Bundle，用 `github:zengyi1001/dsh-weixin#release` 验证安装。按[桌面验收步骤](docs/weixin-im-parity.md#桌面验收)复测，避免多个实例同时使用同一微信绑定。需要回退时可指定已发布的标签，例如 `github:zengyi1001/dsh-weixin#runtime-v0.3.1`。

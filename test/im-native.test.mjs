@@ -41,6 +41,12 @@ test('native QR provisioning uses DSH notice and secret prompt', async t => {
   assert.equal(answers.length, 0)
 })
 
+test('client bundle registers under the plugin package module id', async () => {
+  const client = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(client, /window\.__ModuleLoader__\.load\(\{\s*id: 'dsh-weixin'/u)
+  assert.match(client, /name: 'dsh-weixin\/client'/u)
+})
+
 test('invalid digits, user cancellation and aborted prompts never submit verification', async t => {
   let queries = 0
   t.mock.method(globalThis, 'fetch', async url => {

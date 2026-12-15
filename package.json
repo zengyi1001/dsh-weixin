@@ -1,6 +1,6 @@
 {
   "name": "dsh-weixin",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Weixin private messaging adapter for DeepSeek Harness IM",
   "keywords": [
     "deepseek-harness",

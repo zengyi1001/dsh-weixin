@@ -2,15 +2,17 @@
 
 将微信私聊接入 DeepSeek Harness 0.3 的「机器人」。每个微信机器人由一个指定的 Agent 回复，DSH 为它维护独立会话。同一个 Agent 预设可以用于多个机器人，各机器人的聊天历史独立。
 
-**适用版本**　插件 0.3.0 当前声明兼容 DSH `0.3.0-rc.1`，需要同版本的 IM Bundle。
+**适用版本**　插件 0.3.1 当前声明兼容 DSH `0.3.0-rc.1`，需要同版本的 IM Bundle。
 
 ## 在桌面版连接微信
 
-在「插件 → 添加插件」中粘贴以下地址。默认从 `main` 安装，无需指定分支。
+在「插件 → 添加插件」中粘贴以下地址。请保留末尾的 `#release`，该分支包含预编译文件，无需本地构建。
 
 ```text
-github:zengyi1001/dsh-weixin
+github:zengyi1001/dsh-weixin#release
 ```
+
+如需固定安装 0.3.1，使用 `github:zengyi1001/dsh-weixin#runtime-v0.3.1`。[默认分支 main](https://github.com/zengyi1001/dsh-weixin/tree/main) 仅用于源码开发。
 
 1. 确认桌面版已启用 `@deepseek-ai/dsh-im-bundle`，在同一个 profile 中安装微信插件，按提示重启。
 2. 打开「机器人 → 添加机器人 → weixin」。设置名称、Agent 预设、模型和工作目录，选择扫码绑定。请使用扫码方式，通用的手动凭据表单缺少微信绑定用户信息。
