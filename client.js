@@ -144,6 +144,7 @@ window.__ModuleLoader__.load({
       ctx.effect(() => watchPin(ctx), 'weixin verification')
       const selector = '[role="radiogroup"] > button[role="radio"]'
       const attr = 'data-dsh-weixin-mark'
+      const labelAttr = 'data-dsh-weixin-label'
       const style = document.createElement('style')
       style.textContent = pinStyle + `[${attr}] { background: center / 24px 24px no-repeat url("data:image/svg+xml,${encodeURIComponent(mark)}"); }
         [${attr}] > svg { visibility: hidden; }`
@@ -151,8 +152,15 @@ window.__ModuleLoader__.load({
         for (const button of root.querySelectorAll(selector)) {
           const icon = button.querySelector(':scope > span[aria-hidden="true"]:first-child')
           if (!icon?.querySelector('svg')) continue
-          const label = icon.nextElementSibling?.firstElementChild?.textContent?.trim()
-          icon.toggleAttribute(attr, label === 'weixin' && !!button.closest('dialog, [role="dialog"], [aria-modal="true"]'))
+          const labelNode = icon.nextElementSibling?.firstElementChild
+          const label = labelNode?.textContent?.trim()
+          const inDialog = !!button.closest('dialog, [role="dialog"], [aria-modal="true"]')
+          const isWeixin = inDialog && (label === 'weixin' || label === '微信')
+          icon.toggleAttribute(attr, isWeixin)
+          if (isWeixin && label === 'weixin' && labelNode.childNodes.length === 1 && labelNode.firstChild.nodeType === Node.TEXT_NODE) {
+            labelNode.setAttribute(labelAttr, labelNode.textContent)
+            labelNode.firstChild.data = '微信'
+          }
         }
       }
       document.head.append(style)
@@ -169,6 +177,10 @@ window.__ModuleLoader__.load({
         observer.disconnect()
         style.remove()
         document.querySelectorAll(`[${attr}]`).forEach(icon => icon.removeAttribute(attr))
+        document.querySelectorAll(`[${labelAttr}]`).forEach(label => {
+          if (label.firstChild?.data === '微信') label.firstChild.data = label.getAttribute(labelAttr)
+          label.removeAttribute(labelAttr)
+        })
       }, 'weixin platform mark')
     }
     return { name: 'dsh-weixin/client', inject: ['connection'], apply }
