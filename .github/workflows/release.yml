@@ -8,7 +8,27 @@ permissions:
   contents: read
 
 jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 使用 rc.1 SDK 回归测试
+        run: |
+          npm install --ignore-scripts --no-save --package-lock=false \
+            @deepseek-ai/dsh-credentials@0.3.0-rc.1 \
+            @deepseek-ai/dsh-im@0.3.0-rc.1 \
+            @deepseek-ai/dsh-im-connector@0.3.0-rc.1
+          npm run typecheck
+          npm test
+
   build:
+    needs: regression
     runs-on: ubuntu-latest
     permissions:
       contents: write
