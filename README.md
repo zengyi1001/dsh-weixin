@@ -17,7 +17,29 @@ StorageError: unit 'im_sessions': stored version 1 is not accepted by version 2
 
 **为什么重装微信插件无效。** 微信、QQ 和飞书共用 DSH 官方 IM 组件（`@deepseek-ai/dsh-im`）管理的会话存储。0.4.0-rc.1 将存储格式从 v1 改为 v2，未自动迁移旧数据。读取失败时，IM 服务无法启动，依赖它的微信插件也无法加载。
 
-**已经遇到此错误怎么办？** 完全退出 DSH，先备份当前数据，保留升级前的备份。请勿删除 `~/.dsh/storages/im_sessions.json` 或只修改其中的版本号，这可能导致多个机器人的会话关联丢失。请向 [DeepSeek Harness 官方反馈](https://github.com/deepseek-ai/deepseek-harness/issues)，附上升级前后的版本号和上述错误行，按官方指导迁移。无需上传会话文件或凭据。
+### 保留历史记录并迁移 IM 会话
+
+确认是上述版本错误后，可以使用本项目提供的独立脚本。它只在本机操作 `storages/im_sessions.json`，不会联网，也不会修改机器人凭据、消息文件或 Agent 会话内容。**迁移覆盖同一数据目录下的所有 IM 平台。**
+
+1. 完全退出 DSH 桌面版，停止使用该数据目录的 Web 和后台服务，备份整个数据目录。脚本不会替你关闭 DSH。迁移完成后请使用 0.4 打开该目录。
+2. 准备 Node.js 22.13 或更高版本。打开 [迁移脚本](https://github.com/zengyi1001/dsh-weixin/blob/main/scripts/migrate-im-sessions.mjs)，点击 GitHub 的 **Download raw file**，在下载目录打开终端。只需这一个文件，无需安装 npm 依赖。
+3. 运行下面的命令。核对终端显示的文件路径和记录数量，确认 DSH 已退出后，输入 `YES` 并回车。输入其他内容会取消。
+
+```sh
+node migrate-im-sessions.mjs --apply
+```
+
+如需先检查，去掉 `--apply` 即可，不会写入文件。脚本默认使用环境变量 `DSH_HOME`，未设置时使用 `~/.dsh`。自定义目录可用以下命令，路径应指向包含 `storages` 的目录。
+
+```sh
+node migrate-im-sessions.mjs --home "/path/to/.dsh" --apply
+```
+
+**迁移成功后**，在 DSH 0.4 的「机器人」页面确认原有机器人仍在，向原来的机器人发消息验证收发。脚本保留会话 ID、投递及重置记录。原文件备份与会话文件在同一目录，文件名为 `im_sessions.json.<唯一标识>.v1.bak`，具体路径会显示在终端。重复运行会跳过已迁移的 v2 文件。
+
+**如果脚本停止**，请先检查提示。脚本只自动转换每个会话均有且仅有一个可写主聊天的常规绑定。遇到多绑定、只读绑定、线程或异常记录，整批停止，原文件保持不变。找不到文件时请核对数据目录。请勿删除原文件或只改版本号。需要帮助时可向 [DeepSeek Harness 官方反馈](https://github.com/deepseek-ai/deepseek-harness/issues)，提供版本号和错误行即可，请勿上传会话文件或凭据。
+
+**如需回退到 0.3**，先退出 DSH，另存迁移后产生的新数据，再恢复升级前的完整备份并使用原版本启动。脚本生成的 `.v1.bak` 只备份了 IM 会话文件，无法恢复其他数据或合并迁移后的新消息。
 
 ## 在桌面版连接微信
 
