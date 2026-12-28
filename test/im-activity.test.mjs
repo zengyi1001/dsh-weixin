@@ -4,10 +4,11 @@ import { installActivity } from '../lib/im/src/im/activity.js'
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-function fixture(t) {
+function fixture(t, im) {
   const listeners = new Map()
   const requests = []
   const ctx = {
+    get: name => name === 'im' ? im : undefined,
     on(name, callback) {
       listeners.set(name, callback)
       return () => listeners.delete(name)
@@ -157,6 +158,57 @@ test('only inbound owner direct turns for this bot trigger typing', async (t) =>
   ])
     activity({ ...base, trigger }, 'start')
   t.mock.timers.tick(10_000)
+  await tick()
+  assert.deepEqual(requests, [])
+})
+
+test('0.4 uses native output resolution and stops renewing after permission is revoked', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const calls = []
+  const { listeners, requests, base } = fixture(t, {
+    async resolveChat(request) {
+      calls.push(request)
+      if (calls.length > 1) throw new Error('read-only')
+      return request.trigger.chat
+    },
+  })
+  delete base.session.bindings
+  listeners.get('im/activity')(base, 'start')
+  t.mock.timers.tick(600)
+  await tick()
+  assert.deepEqual(calls, [{ session: base.session, trigger: base.trigger, kind: 'output', purpose: 'output' }])
+  assert.deepEqual(requests.map(r => r.status), [1])
+  t.mock.timers.tick(5000)
+  await tick()
+  assert.deepEqual(requests.map(r => r.status), [1, 2])
+})
+
+test('0.4 never falls back to a legacy grant when output is redirected or denied', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { listeners, requests, base } = fixture(t, {
+    async resolveChat({ session }) {
+      if (session.sessionId === 'denied') throw new Error('denied')
+      return { key: 'other' }
+    },
+  })
+  for (const sessionId of ['denied', 'redirected']) {
+    listeners.get('im/activity')({ ...base, session: { ...base.session, sessionId } }, 'start')
+  }
+  t.mock.timers.tick(600)
+  await tick()
+  assert.deepEqual(requests, [])
+})
+
+test('a late output grant cannot start typing after the turn ends', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = Promise.withResolvers()
+  const { listeners, requests, base } = fixture(t, { resolveChat: () => pending.promise })
+  delete base.session.bindings
+  const activity = listeners.get('im/activity')
+  activity(base, 'start')
+  t.mock.timers.tick(600)
+  activity(base, 'end')
+  pending.resolve(base.trigger.chat)
   await tick()
   assert.deepEqual(requests, [])
 })

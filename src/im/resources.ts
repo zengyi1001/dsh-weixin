@@ -2,8 +2,7 @@ import type { Journal } from './journal.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmod, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { h, type Element } from '@deepseek-ai/satori-element'
-import type { Bot } from '@deepseek-ai/cordis-plugin-im-core'
+import { h, type Element, type Bot } from '@deepseek-ai/cordis-plugin-im-core'
 
 const RESOURCE_TTL_MS = 60 * 60_000
 const MAX_RESOURCE_BYTES = 16 * 1024 * 1024

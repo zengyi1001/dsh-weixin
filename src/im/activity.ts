@@ -10,6 +10,7 @@ const MAX_TYPING_MS = 120_000
 type Run = {
   key: string
   chatId: string
+  activity: ImActivity
   contextToken: string
   abort: AbortController
   ticket?: string
@@ -23,9 +24,18 @@ function messageId(activity: ImActivity): string | undefined {
   return typeof id === 'string' && id ? id : undefined
 }
 
-function hasWritableBinding(activity: ImActivity): boolean {
-  const chat = activity.trigger?.chat
-  return !!chat && activity.session.bindings.some((binding) => binding.chat === chat.key && binding.writable)
+// 0.3 stores grants on the session. From 0.4 the host resolves output
+// permissions per turn and may redirect output to a different chat.
+type OutputResolver = {
+  resolveChat?(request: Pick<ImActivity, 'session' | 'trigger'> & {
+    kind: 'output'
+    purpose: 'output'
+  }): Promise<{ key: string }>
+}
+
+function legacyWritable({ session, trigger }: ImActivity): boolean {
+  const bindings = (session as { bindings?: { chat: string; writable: boolean }[] }).bindings
+  return bindings?.some(binding => binding.chat === trigger?.chat.key && binding.writable) ?? false
 }
 
 /** Attach Weixin typing indicators to native DSH activity. */
@@ -35,13 +45,24 @@ export function installActivity(
   auth: Auth,
   getToken: (messageId: string) => string | undefined,
 ): { dispose(): void } {
+  const im = ctx.get('im') as OutputResolver | undefined
+  const canType = async (activity: ImActivity) => {
+    const { session, trigger } = activity
+    if (!im?.resolveChat) return legacyWritable(activity)
+    try {
+      const target = await im.resolveChat({ session, trigger, kind: 'output', purpose: 'output' })
+      return target.key === trigger?.chat.key
+    } catch {
+      return false
+    }
+  }
   const runs = new Map<string, Run>()
   let disposed = false
   let cached: { ticket: string; until: number } | undefined
 
   const finish = (run: Run) => {
     if (run.abort.signal.aborted) return
-    runs.delete(run.key)
+    if (runs.get(run.key) === run) runs.delete(run.key)
     clearTimeout(run.timer)
     run.abort.abort()
     if (run.ticket)
@@ -52,6 +73,7 @@ export function installActivity(
     const { signal } = run.abort
     if (signal.aborted) return
     try {
+      if (!(await canType(run.activity)) || signal.aborted) return finish(run)
       run.ticket =
         cached && Date.now() < cached.until
           ? cached.ticket
@@ -68,7 +90,8 @@ export function installActivity(
           finish(run)
           return
         }
-        run.timer = setTimeout(() => {
+        run.timer = setTimeout(async () => {
+          if (!(await canType(run.activity)) || signal.aborted) return finish(run)
           if (run.ticket)
             void sendTyping(auth, run.chatId, run.ticket, true, signal)
               .catch(() => {})
@@ -103,7 +126,7 @@ export function installActivity(
       chat.bot !== botId ||
       chat.ref.type !== 'direct' ||
       chat.ref.id !== auth.ownerId ||
-      !hasWritableBinding(activity)
+      (!im?.resolveChat && !legacyWritable(activity))
     ) {
       if (run) finish(run)
       return
@@ -115,6 +138,7 @@ export function installActivity(
       if (!contextToken) return
       const next: Run = {
         key,
+        activity,
         chatId: chat.ref.id,
         contextToken,
         abort: new AbortController(),

@@ -9,6 +9,9 @@ permissions:
 
 jobs:
   regression:
+    strategy:
+      matrix:
+        dsh: ['0.3.0-rc.1', '0.3.0-rc.5', '0.4.0-rc.1']
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -18,12 +21,23 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: 使用 rc.1 SDK 回归测试
+      - name: 回归测试 DSH ${{ matrix.dsh }}
+        env:
+          SDK: ${{ matrix.dsh }}
         run: |
+          packages=(@deepseek-ai/cordis-plugin-im-markdown@~4.0.1)
+          if [[ "$SDK" == 0.4.* ]]; then
+            packages=(
+              @deepseek-ai/cordis@~4.3.0
+              @deepseek-ai/cordis-plugin-http@~1.7.0
+              @deepseek-ai/cordis-plugin-im-core@~5.1.0
+              @deepseek-ai/cordis-plugin-im-markdown@~4.1.0
+            )
+          fi
           npm install --ignore-scripts --no-save --package-lock=false \
-            @deepseek-ai/dsh-credentials@0.3.0-rc.1 \
-            @deepseek-ai/dsh-im@0.3.0-rc.1 \
-            @deepseek-ai/dsh-im-connector@0.3.0-rc.1
+            "@deepseek-ai/dsh-credentials@$SDK" \
+            "@deepseek-ai/dsh-im@$SDK" \
+            "@deepseek-ai/dsh-im-connector@$SDK" "${packages[@]}"
           npm run typecheck
           npm test
 

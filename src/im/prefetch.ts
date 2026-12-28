@@ -1,6 +1,6 @@
 /** Bounded, account-scoped inbound media prefetching. */
 
-import type { Element } from '@deepseek-ai/satori-element'
+import type { Element } from '@deepseek-ai/cordis-plugin-im-core'
 import type { Original } from './journal.js'
 import type { createMediaReceiver } from './media.js'
 

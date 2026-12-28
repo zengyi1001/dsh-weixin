@@ -1,8 +1,9 @@
 /** Native Satori media handling for the Weixin iLink adapter. */
 
 import { randomBytes } from 'node:crypto'
-import { h, type Element } from '@deepseek-ai/satori-element'
 import {
+  h,
+  type Element,
   defineMode,
   ElementRegistry,
   PlatformError,

@@ -1,6 +1,6 @@
 # DSH-Weixin 开发说明
 
-开发依赖固定在 DSH 0.3.0-rc.2，持续集成同时回归测试 rc.1。最低要求为 Node.js 22.13.0，建议使用 Node.js 24。请在仓库根目录执行以下检查。
+开发依赖固定在 DSH 0.3.0-rc.2，持续集成同时回归测试 0.3.0-rc.1、0.3.0-rc.5 和 0.4.0-rc.1。最低要求为 Node.js 22.13.0，建议使用 Node.js 24。请在仓库根目录执行以下检查。
 
 ```sh
 npm ci
@@ -14,7 +14,7 @@ npm pack --dry-run
 - `src/im/platform.ts` 向 IM Connector 注册微信，处理扫码、数字验证和凭据匹配。
 - `src/im/adapter.ts` 将私聊交给 Satori，并将 Agent 的文字和附件发送到绑定微信。DSH 负责会话、调度和通用 IM 工具。
 - `src/im/migrate.ts` 按需导入当前 profile 的旧账号。旧数据库只读，原有角色、收件箱、指定会话及其历史不参与新会话。
-- `src/im/activity.ts` 根据 DSH 的 `im/activity` 仅为匹配的可写微信会话更新输入状态。命令、审批和任务输出由 DSH 处理。
+- `src/im/activity.ts` 根据 DSH 的 `im/activity` 仅为匹配的可写微信会话更新输入状态。0.3 根据会话绑定判断可写性，0.4 在开始和续期前调用宿主的 `resolveChat`，仅在获准的输出目标与触发私聊一致时发送输入状态。命令、审批和任务输出由 DSH 处理。
 - `src/im/journal.ts` 与 `src/im/delivery.ts` 保存交付前的消息和游标，按需合并，交付后由 DSH 调度。
 - `src/im/media.ts` 和 `src/im/resources.ts` 负责媒体转换和临时资源，`src/im/text.ts` 负责分段和引用。
 

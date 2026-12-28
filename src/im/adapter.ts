@@ -1,9 +1,10 @@
-/** Native DSH 0.3 Satori adapter for owner-only Weixin direct messages. */
+/** Native DSH Satori adapter for owner-only Weixin direct messages. */
 
 import { readFileSync } from 'node:fs'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { h, type Element } from '@deepseek-ai/satori-element'
 import {
+  h,
+  type Element,
   Adapter,
   toText,
   PlatformError,

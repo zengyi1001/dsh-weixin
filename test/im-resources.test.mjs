@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, stat, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { h } from '@deepseek-ai/satori-element'
+import { h } from '@deepseek-ai/cordis-plugin-im-core'
 import { installResources } from '../lib/im/src/im/resources.js'
 
 async function temporary(t) {
