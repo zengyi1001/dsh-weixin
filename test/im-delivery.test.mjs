@@ -28,8 +28,9 @@ function take(j, ...args) {
   return batch
 }
 const ids = (b) => b.originals.map((m) => m.message_id)
-async function until(ready) {
-  for (let i = 0; i < 200; i++) {
+async function until(ready, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
     if (ready()) return
     await sleep(10)
   }
@@ -120,7 +121,8 @@ test('delivery invokes warm and retries the same frozen batch without waiting on
     j.close()
   })
   q.accept([msg('a'), msg('b')], 'c')
-  await until(() => attempts === 2 && j.count === 0)
+  // Allow for the initial debounce, the 2 s retry delay and CI scheduling.
+  await until(() => attempts === 2 && j.count === 0, 5000)
   assert.deepEqual(seen, ['a', 'b', 'a,b'])
 })
 
