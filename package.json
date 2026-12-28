@@ -1,6 +1,6 @@
 {
   "name": "dsh-weixin",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Weixin private messaging adapter for DeepSeek Harness IM",
   "keywords": [
     "deepseek-harness",
@@ -16,7 +16,7 @@
   },
   "engines": {
     "node": ">=22.13.0",
-    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"
   },
   "type": "module",
   "main": "lib/im/index.js",
@@ -39,14 +39,13 @@
     "docs/weixin-im-parity.md"
   ],
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0",
-    "@deepseek-ai/cordis-plugin-http": "~1.6.1",
-    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1",
-    "@deepseek-ai/dsh-im-connector": ">=0.3.0-rc.1 <0.4.0-0"
+    "@deepseek-ai/cordis": "~4.2.0 || ~4.3.0",
+    "@deepseek-ai/cordis-plugin-http": "~1.6.1 || ~1.7.0",
+    "@deepseek-ai/cordis-plugin-im-core": "~5.0.1 || ~5.1.0",
+    "@deepseek-ai/dsh-im-connector": ">=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"
   },
   "dependencies": {
-    "@deepseek-ai/satori-element": "~4.0.1",
-    "@deepseek-ai/schemastery": "~3.20.0",
+    "@deepseek-ai/schemastery": "~3.20.0 || ~3.21.0",
     "silk-wasm": "^3.7.1"
   },
   "dsh": {

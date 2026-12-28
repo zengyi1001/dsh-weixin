@@ -1,6 +1,5 @@
 /** Native Satori media handling for the Weixin iLink adapter. */
-import { type Element } from '@deepseek-ai/satori-element';
-import { type Mode, type PrepareContext, type ResourceRef } from '@deepseek-ai/cordis-plugin-im-core';
+import { type Element, type Mode, type PrepareContext, type ResourceRef } from '@deepseek-ai/cordis-plugin-im-core';
 import type { Auth, InboundMessage } from '../ilink.js';
 export type WeixinMediaNode = string | {
     ref: ResourceRef;

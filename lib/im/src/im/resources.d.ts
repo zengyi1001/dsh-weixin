@@ -1,6 +1,5 @@
 import type { Journal } from './journal.js';
-import { type Element } from '@deepseek-ai/satori-element';
-import type { Bot } from '@deepseek-ai/cordis-plugin-im-core';
+import { type Element, type Bot } from '@deepseek-ai/cordis-plugin-im-core';
 export type ResourceRewriter = ((elements: Element[]) => Promise<Element[]>) & {
     dispose(): void;
 };

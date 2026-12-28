@@ -1,4 +1,4 @@
-/** Native DSH 0.3 Satori adapter for owner-only Weixin direct messages. */
+/** Native DSH Satori adapter for owner-only Weixin direct messages. */
 import { Adapter, PlatformError, type Mode, type PrepareContext, type ResolvedResource, type ResourceKind, type ResourceRef, type SendContext, type SentPart, type Target } from '@deepseek-ai/cordis-plugin-im-core';
 import type { Context } from '@deepseek-ai/cordis';
 import { type MediaTypes } from './media.js';
